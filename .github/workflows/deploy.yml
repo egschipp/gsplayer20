@@ -192,7 +192,7 @@ jobs:
 
   deploy:
     name: Deploy To ARM Runner
-    if: needs.build.result == 'success'
+    if: always() && needs.build.result == 'success'
     needs: build
     concurrency:
       group: gsplayer20-production-deploy

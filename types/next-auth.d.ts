@@ -8,6 +8,7 @@ declare module "next-auth" {
     error?: string;
     spotifyUserId?: string;
     spotifyAccountId?: string;
+    spotifyProduct?: string;
     appUserId?: string;
   }
 }
@@ -20,6 +21,7 @@ declare module "next-auth/jwt" {
     error?: string;
     spotifyUserId?: string;
     spotifyAccountId?: string;
+    spotifyProduct?: string;
     appUserId?: string;
   }
 }

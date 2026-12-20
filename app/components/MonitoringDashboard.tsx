@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { clientFetch } from "@/lib/http/clientFetch";
+import type { UserSpotifyAvailability } from "@/lib/spotify/userStatus";
 import { PLAYBACK_FEATURE_FLAGS } from "@/lib/playback/featureFlags";
 import {
   describeEndpoint,
@@ -182,6 +183,7 @@ type DiagnosticsPayload = {
 
 type UserStatusPayload = {
   status?: string;
+  spotifyAvailability?: UserSpotifyAvailability;
   profile?: {
     id?: string | null;
     display_name?: string | null;
@@ -327,8 +329,7 @@ export default function MonitoringDashboard() {
       setUserStatus({ status: `ERROR_${res.status}` });
       return;
     }
-    const data = (await res.json()) as UserStatusPayload;
-    setUserStatus(data);
+    setUserStatus((await res.json()) as UserStatusPayload);
   }, []);
 
   const refreshDbStatus = useCallback(async () => {
@@ -1404,7 +1405,11 @@ export default function MonitoringDashboard() {
                     <KpiCard
                       title="Connection"
                       value={authStatusLabel}
-                      subtitle={summary?.authStatus.userId ?? "no user"}
+                      subtitle={
+                        userStatus?.spotifyAvailability?.reason === "QUOTA_EXCEEDED"
+                          ? "Spotify Personal quota exhausted"
+                          : (summary?.authStatus.userId ?? "no user")
+                      }
                       tone={authStatusTone}
                       meter={
                         authStatusTone === "ok"

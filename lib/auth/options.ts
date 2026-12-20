@@ -218,6 +218,8 @@ export function getAuthOptions(): NextAuthOptions {
             scope: account.scope,
             spotifyUserId,
             spotifyAccountId,
+            spotifyProduct:
+              typeof rawProfile?.product === "string" ? rawProfile.product : undefined,
             appUserId: user.id,
           };
         }
@@ -287,7 +289,8 @@ export function getAuthOptions(): NextAuthOptions {
         session.scope = token.scope as string | undefined;
         session.error = token.error as string | undefined;
         session.spotifyUserId = token.spotifyUserId as string | undefined;
-        session.spotifyAccountId = token.spotifyAccountId as string | undefined;
+        session.spotifyAccountId = token.spotifyAccountId;
+        session.spotifyProduct = token.spotifyProduct;
         session.appUserId = token.appUserId as string | undefined;
         return session;
       },

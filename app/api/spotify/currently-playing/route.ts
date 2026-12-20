@@ -1,3 +1,4 @@
+import { spotifyLimitResponse } from "@/lib/spotify/routeError";
 import { spotifyFetch } from "@/lib/spotify/client";
 import { SpotifyFetchError } from "@/lib/spotify/errors";
 import {
@@ -116,17 +117,7 @@ export async function GET(req: NextRequest) {
           },
         });
       }
-      if (error.status === 429) {
-        const retryAfter =
-          error.retryAfterMs && error.retryAfterMs > 0
-            ? Math.max(1, Math.ceil(error.retryAfterMs / 1000))
-            : null;
-        return jsonNoStore(
-          { error: "RATE_LIMIT", ...(retryAfter ? { retryAfter } : {}) },
-          429,
-          retryAfter ? { "Retry-After": String(retryAfter) } : undefined
-        );
-      }
+      if (error.status === 429) return spotifyLimitResponse(error);
       return jsonNoStore({ error: "SPOTIFY_UPSTREAM" }, 502);
     }
     if (String(error).includes("UserNotAuthenticated")) {

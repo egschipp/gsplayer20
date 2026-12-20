@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { classifySpotifyErrorCode, shouldRetrySpotifyRequest } from "./errorPolicy";
 
-test("distinguishes an extended-quota response from a rolling rate limit", () => {
+test("distinguishes Personal quota exhaustion from a short-term rate limit", () => {
   assert.equal(
     classifySpotifyErrorCode(
       429,

@@ -1655,29 +1655,20 @@ export default function SpotifyPlayer({
     };
   }, []);
 
-  const applyRateLimit = useCallback((res: Response) => {
-    if (res.status !== 429) return false;
-    if (res.headers.get("X-Spotify-Error") === "QUOTA_EXCEEDED") {
-      rateLimitRef.current.until = Date.now() + PLAYER_RETRY_AFTER_MAX_MS;
-      setError(
-        "Spotify Development Mode quota is exhausted. Wait for the quota window to recover."
-      );
-      return true;
-    }
-    const retry = res.headers.get("Retry-After");
-    const parsedRetryMs = retry ? Number(retry) * 1000 : NaN;
-    const retryMs =
-      Number.isFinite(parsedRetryMs) && parsedRetryMs > 0
-        ? Math.min(parsedRetryMs, PLAYER_RETRY_AFTER_MAX_MS)
-        : rateLimitRef.current.backoffMs;
-    rateLimitRef.current.until = Date.now() + retryMs;
-    rateLimitRef.current.backoffMs = Math.min(rateLimitRef.current.backoffMs * 2, 60000);
+  const applySpotifyBackoff = useCallback((retryMs: number, quotaExceeded: boolean) => {
+    const wait =
+      Number.isFinite(retryMs) && retryMs > 0
+        ? retryMs
+        : quotaExceeded
+          ? 15 * 60_000
+          : rateLimitRef.current.backoffMs;
+    rateLimitRef.current.until = Math.max(rateLimitRef.current.until, Date.now() + wait);
+    rateLimitRef.current.backoffMs = Math.min(rateLimitRef.current.backoffMs * 2, 60_000);
     setError(
-      getPlayerErrorMessage("RATE_LIMITED", {
-        retryAfterSec: Math.ceil(retryMs / 1000),
-      })
+      quotaExceeded
+        ? "This Spotify feature is temporarily unavailable because the Personal quota is exhausted."
+        : getPlayerErrorMessage("RATE_LIMITED", { retryAfterSec: Math.ceil(wait / 1000) })
     );
-    return true;
   }, []);
 
   const refreshClientAccessToken = useCallback(async (force = false) => {
@@ -1886,7 +1877,13 @@ export default function SpotifyPlayer({
                   signal: controller.signal,
                 });
 
-          if (applyRateLimit(res)) return null;
+          if (res.status === 429) {
+            applySpotifyBackoff(
+              Number(res.headers.get("Retry-After")) * 1000,
+              res.headers.get("X-Spotify-Error") === "QUOTA_EXCEEDED"
+            );
+            return null;
+          }
 
           if (res.ok) {
             if (isPlaybackCommand) {
@@ -1989,7 +1986,7 @@ export default function SpotifyPlayer({
 
       return null;
     },
-    [applyRateLimit, emitPlaybackMetric, refreshClientAccessToken]
+    [applySpotifyBackoff, emitPlaybackMetric, refreshClientAccessToken]
   );
 
   const enqueuePlaybackCommand = useCallback(
@@ -3334,6 +3331,11 @@ export default function SpotifyPlayer({
 
     const connect = () => {
       if (cancelled) return;
+      const backoff = rateLimitRef.current.until - Date.now();
+      if (backoff > 0) {
+        retryTimer = setTimeout(connect, Math.min(backoff, 2_147_483_647));
+        return;
+      }
       source = new EventSource("/api/spotify/me/player/stream");
 
       const onSnapshot = (event: Event) => {
@@ -3370,12 +3372,14 @@ export default function SpotifyPlayer({
           payload = null;
         }
         const code = typeof payload?.code === "string" ? payload.code : "";
+        if (payload?.status === 429) {
+          applySpotifyBackoff(Number(payload.retryAfterMs), code === "QUOTA_EXCEEDED");
+        }
         if (
-          code === "RATE_LIMIT" ||
+          payload?.status === 429 ||
           code === "SPOTIFY_UPSTREAM" ||
           code === "STREAM_FAILED"
         ) {
-          // Force watchdog poll to take over quickly.
           lastStreamSnapshotAtRef.current = 0;
         }
       };
@@ -3394,7 +3398,7 @@ export default function SpotifyPlayer({
       };
 
       source.addEventListener("snapshot", onSnapshot as EventListener);
-      source.addEventListener("error", onStreamErrorEvent as EventListener);
+      source.addEventListener("spotify-error", onStreamErrorEvent as EventListener);
       source.onerror = onStreamTransportError;
     };
 
@@ -3406,6 +3410,7 @@ export default function SpotifyPlayer({
     };
   }, [
     accessToken,
+    applySpotifyBackoff,
     enablePlaybackStream,
     getMonotonicNow,
     ingestApiSnapshot,
@@ -5552,7 +5557,7 @@ export default function SpotifyPlayer({
           scheduleNext();
           return;
         }
-        setError(null);
+        if (Date.now() >= rateLimitRef.current.until) setError(null);
         postCrossTabEvent({
           type: "sync",
           at: Date.now(),
@@ -5622,7 +5627,7 @@ export default function SpotifyPlayer({
       }
       const base = overrideDelay ?? baseDelay;
       const waitExtra = Math.max(rateLimitRef.current.until - Date.now(), 0);
-      const delay = Math.min(base + waitExtra, 20000);
+      const delay = Math.min(Math.max(Math.min(base, 20_000), waitExtra), 2_147_483_647);
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
       pollTimerRef.current = setTimeout(poll, delay);
     }

@@ -1,3 +1,4 @@
+import { spotifyLimitResponse } from "@/lib/spotify/routeError";
 import { NextRequest } from "next/server";
 import { SpotifyFetchError } from "@/lib/spotify/errors";
 import { spotifyFetch } from "@/lib/spotify/client";
@@ -87,27 +88,8 @@ function mapSpotifyError(error: unknown) {
       return jsonNoStore({ error: "FORBIDDEN" }, 403);
     }
     if (error.status === 404) return jsonNoStore({ error: "NOT_FOUND" }, 404);
-    if (error.status === 429) {
-      if (error.code === "QUOTA_EXCEEDED") {
-        return jsonNoStore(
-          {
-            error: "QUOTA_EXCEEDED",
-            message: "Spotify Development Mode quota is exhausted.",
-          },
-          429,
-          { "X-Spotify-Error": "QUOTA_EXCEEDED" }
-        );
-      }
-      const retryAfter =
-        error.retryAfterMs && error.retryAfterMs > 0
-          ? Math.max(1, Math.ceil(error.retryAfterMs / 1000))
-          : null;
-      return jsonNoStore(
-        { error: error.code || "RATE_LIMIT", ...(retryAfter ? { retryAfter } : {}) },
-        429,
-        retryAfter ? { "Retry-After": String(retryAfter) } : undefined
-      );
-    }
+    if (error.status === 429)
+      return spotifyLimitResponse(error, error.code || "RATE_LIMIT");
     return jsonNoStore({ error: "SPOTIFY_UPSTREAM" }, 502);
   }
   if (String(error).includes("UserNotAuthenticated")) {

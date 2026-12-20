@@ -1,3 +1,4 @@
+import { SpotifyFetchError } from "@/lib/spotify/errors";
 import type { NextRequest } from "next/server";
 import { getDb } from "@/lib/db/client";
 import {
@@ -28,7 +29,7 @@ import {
   normalizeTrackId,
   type SpotifyPlaylistItemsResponse,
 } from "@/lib/spotify/playlistItems";
-import { mapSpotifyRouteError } from "@/lib/spotify/routeError";
+import { mapSpotifyRouteError, spotifyLimitResponse } from "@/lib/spotify/routeError";
 
 export const runtime = "nodejs";
 
@@ -40,6 +41,9 @@ function createMutationId() {
 }
 
 function playlistItemErrorResponse(error: unknown) {
+  if (error instanceof SpotifyFetchError && error.status === 429) {
+    return spotifyLimitResponse(error, "SPOTIFY_RATE_LIMIT");
+  }
   const mapped = mapSpotifyRouteError(error, {
     notFoundCode: "PLAYLIST_NOT_FOUND",
   });

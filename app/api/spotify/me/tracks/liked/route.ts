@@ -1,3 +1,4 @@
+import { spotifyLimitResponse } from "@/lib/spotify/routeError";
 import {
   jsonError,
   jsonNoStore,
@@ -50,7 +51,6 @@ function mapSpotifyError(error: unknown) {
   if (error instanceof SpotifyFetchError) {
     if (error.status === 401) return { status: 401, code: "SPOTIFY_AUTH" };
     if (error.status === 403) return { status: 403, code: "SPOTIFY_SCOPE_OR_PREMIUM" };
-    if (error.status === 429) return { status: 429, code: "SPOTIFY_RATE_LIMIT" };
     return { status: 502, code: `SPOTIFY_${error.status}` };
   }
   const message = String(error);
@@ -86,6 +86,9 @@ export async function GET(req: Request) {
     const liked = await getLikedState(trackId);
     return jsonNoStore({ trackId, liked });
   } catch (error) {
+    if (error instanceof SpotifyFetchError && error.status === 429) {
+      return spotifyLimitResponse(error, "SPOTIFY_RATE_LIMIT");
+    }
     const mapped = mapSpotifyError(error);
     return jsonError(mapped.code, mapped.status);
   }
@@ -170,6 +173,9 @@ export async function POST(req: Request) {
       mutatedAt: Date.now(),
     });
   } catch (error) {
+    if (error instanceof SpotifyFetchError && error.status === 429) {
+      return spotifyLimitResponse(error, "SPOTIFY_RATE_LIMIT");
+    }
     const mapped = mapSpotifyError(error);
     return jsonError(mapped.code, mapped.status);
   }
@@ -225,6 +231,9 @@ export async function DELETE(req: Request) {
       mutatedAt: Date.now(),
     });
   } catch (error) {
+    if (error instanceof SpotifyFetchError && error.status === 429) {
+      return spotifyLimitResponse(error, "SPOTIFY_RATE_LIMIT");
+    }
     const mapped = mapSpotifyError(error);
     return jsonError(mapped.code, mapped.status);
   }

@@ -5,7 +5,6 @@ import { recordSpotifyRateLimitBackoff } from "@/lib/observability/rateLimit";
 import { recordRateLimitActivity } from "@/lib/observability/rateLimitActivities";
 import { recordSlowActivity } from "@/lib/observability/slowActivities";
 import {
-  registerSpotifyRateLimit,
   registerSpotifyRequestFailure,
   registerSpotifyRequestSuccess,
   scheduleSpotifyRequest,
@@ -22,17 +21,14 @@ import {
   inferSpotifyRequestPriority,
   type SpotifyRequestPriority,
 } from "@/lib/spotify/requestPriority";
-import {
-  blockSharedSpotifyRequests,
-  reserveSharedSpotifyRequest,
-} from "@/lib/spotify/sharedRequestBudget";
+import { getSpotifyRequestBudget } from "@/lib/spotify/sharedRequestBudget";
+import { parseRetryAfterMs, readSpotify429 } from "../../worker/spotifyRateLimit.cjs";
 import {
   classifySpotifyErrorCode,
   shouldRetrySpotifyRequest,
 } from "@/lib/spotify/errorPolicy";
 
-const RETRY_AFTER_MIN_MS = 1_000;
-const RETRY_AFTER_MAX_MS = Number(process.env.SPOTIFY_RETRY_AFTER_MAX_MS || "120000");
+const MAX_INLINE_RETRY_WAIT_MS = 5_000;
 const MIN_INTERVAL_ME_PLAYER_STATE_GET_MS = Number(
   process.env.SPOTIFY_MIN_INTERVAL_ME_PLAYER_STATE_GET_MS || "1500"
 );
@@ -103,28 +99,6 @@ export class SpotifyApiError extends Error {
   }
 }
 
-function normalizeRetryAfterMs(valueMs: number | null): number | null {
-  if (valueMs == null || !Number.isFinite(valueMs)) return null;
-  return Math.max(RETRY_AFTER_MIN_MS, Math.min(RETRY_AFTER_MAX_MS, Math.floor(valueMs)));
-}
-
-function parseRetryAfterMs(res: Response): number | null {
-  const raw = res.headers.get("retry-after") || res.headers.get("Retry-After");
-  if (!raw) return null;
-  const asSeconds = Number(raw);
-  if (Number.isFinite(asSeconds) && asSeconds > 0) {
-    return normalizeRetryAfterMs(asSeconds * 1000);
-  }
-  const parsedDate = Date.parse(raw);
-  if (Number.isFinite(parsedDate)) {
-    const fromNow = parsedDate - Date.now();
-    if (fromNow > 0) {
-      return normalizeRetryAfterMs(fromNow);
-    }
-  }
-  return null;
-}
-
 function isExpectedHttpCondition(args: {
   status: number;
   endpointGroup: string;
@@ -165,13 +139,6 @@ function isExpectedHttpCondition(args: {
 
 function jitterMs(baseMs: number): number {
   return Math.max(10, Math.round(baseMs * (0.5 + Math.random() * 0.5)));
-}
-
-function waitWithRetryAfterJitter(baseMs: number): number {
-  return Math.min(
-    RETRY_AFTER_MAX_MS,
-    Math.max(baseMs, Math.round(baseMs * (1 + Math.random() * 0.15)))
-  );
 }
 
 function endpointGroup(url: string): string {
@@ -562,16 +529,6 @@ export async function spotifyApiRequest<T>(params: {
           }
 
           try {
-            const sharedBudget = reserveSharedSpotifyRequest({ source: priority });
-            if (!sharedBudget.allowed) {
-              throw new SpotifyApiError({
-                status: 429,
-                code: sharedBudget.reason,
-                retryAfterMs: sharedBudget.retryAfterMs,
-                retryable: true,
-                correlationId,
-              });
-            }
             const minIntervalMs = getReadMinIntervalMs({ group, method });
             if (minIntervalMs > 0) {
               const pacingKey = `${userKey}:${group}:${method}`;
@@ -586,15 +543,26 @@ export async function spotifyApiRequest<T>(params: {
               }
             }
 
-            const result = await scheduleSpotifyRequest({
+            const { result, rateLimit } = await scheduleSpotifyRequest({
               userKey,
               endpoint: group,
               priority,
               run: async () => {
+                const budget = getSpotifyRequestBudget();
+                const slot = await budget.waitForSlot(priority);
+                if (!slot.allowed) {
+                  throw new SpotifyApiError({
+                    status: 429,
+                    code: slot.reason,
+                    retryAfterMs: slot.retryAfterMs,
+                    retryable: slot.reason !== "QUOTA_EXCEEDED",
+                    correlationId,
+                  });
+                }
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), timeoutMs);
                 try {
-                  return await fetch(params.url, {
+                  const result = await fetch(params.url, {
                     method,
                     headers: {
                       Authorization: `Bearer ${params.accessToken}`,
@@ -604,6 +572,11 @@ export async function spotifyApiRequest<T>(params: {
                     body: params.body ? JSON.stringify(params.body) : undefined,
                     signal: controller.signal,
                   });
+                  if (result.status !== 429) return { result, rateLimit: null };
+                  const body = await result.text().catch(() => "");
+                  const limit = readSpotify429(body, result.headers.get("Retry-After"));
+                  budget.block(limit);
+                  return { result, rateLimit: { ...limit, body } };
                 } finally {
                   clearTimeout(timeout);
                 }
@@ -659,13 +632,15 @@ export async function spotifyApiRequest<T>(params: {
               return parsed;
             }
 
-            const text = await result.text();
-            const retryAfterMs = parseRetryAfterMs(result);
-            const code = classifySpotifyErrorCode(result.status, text, group, method);
+            const text = rateLimit?.body ?? (await result.text());
+            const retryAfterMs =
+              rateLimit?.retryAfterMs ??
+              parseRetryAfterMs(result.headers.get("Retry-After"));
+            const code =
+              rateLimit?.reason ??
+              classifySpotifyErrorCode(result.status, text, group, method);
             const retryable = shouldRetrySpotifyRequest(result.status, method, code);
-            const retryWaitMs =
-              normalizeRetryAfterMs(retryAfterMs) ??
-              Math.min(500 * attempt * attempt, 5_000);
+            const retryWaitMs = retryAfterMs ?? Math.min(500 * attempt * attempt, 5_000);
             incCounter("spotify_api_errors_total", {
               endpoint: group,
               endpoint_path: path,
@@ -699,7 +674,7 @@ export async function spotifyApiRequest<T>(params: {
               },
             });
 
-            if (retryable) {
+            if (retryable && !rateLimit) {
               registerUpstreamCircuitFailure({
                 key: upstreamCircuitKey,
                 endpointGroup: group,
@@ -710,13 +685,8 @@ export async function spotifyApiRequest<T>(params: {
               });
             }
 
-            if (result.status === 429) {
-              const waitMs = retryAfterMs ?? retryWaitMs;
-              blockSharedSpotifyRequests({
-                retryAfterMs:
-                  code === "QUOTA_EXCEEDED" ? Math.max(waitMs, 15 * 60_000) : waitMs,
-                reason: code,
-              });
+            if (rateLimit) {
+              const waitMs = rateLimit.retryAfterMs;
               recordRateLimitActivity({
                 activity,
                 source: "spotify_http_429",
@@ -737,15 +707,18 @@ export async function spotifyApiRequest<T>(params: {
                 method,
               });
               recordSpotifyRateLimitBackoff(waitMs);
-              await registerSpotifyRateLimit(userKey, waitMs, group);
             } else if (result.status >= 500) {
               await registerSpotifyRequestFailure(userKey, group);
             }
 
-            if (retryable && attempt < maxAttempts) {
+            if (
+              retryable &&
+              attempt < maxAttempts &&
+              retryWaitMs <= MAX_INLINE_RETRY_WAIT_MS
+            ) {
               const waitMs =
                 retryAfterMs != null
-                  ? waitWithRetryAfterJitter(retryWaitMs)
+                  ? retryWaitMs + Math.floor(Math.random() * 150)
                   : jitterMs(retryWaitMs);
               incCounter("spotify_api_retries_total", {
                 endpoint: group,

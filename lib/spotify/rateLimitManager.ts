@@ -309,38 +309,6 @@ export async function scheduleSpotifyRequest<T>(args: {
   });
 }
 
-export async function registerSpotifyRateLimit(
-  userKey: string,
-  retryAfterMs: number,
-  endpoint: string
-): Promise<void> {
-  const now = nowMs();
-  const current = circuitByUser.get(userKey) || {
-    consecutiveFailures: 0,
-    openUntil: 0,
-  };
-  current.consecutiveFailures += 1;
-  current.openUntil = Math.max(
-    current.openUntil,
-    now + Math.max(1_000, Math.min(120_000, Math.floor(retryAfterMs)))
-  );
-  circuitByUser.set(userKey, current);
-  await writeSharedCircuit(userKey, current);
-
-  incCounter("spotify_rate_limit_events_total", { endpoint });
-  logEvent({
-    level: "warn",
-    event: "spotify_rate_limit_manager_backoff",
-    endpointGroup: endpoint,
-    data: {
-      userKey,
-      retryAfterMs,
-      openUntil: current.openUntil,
-      consecutiveFailures: current.consecutiveFailures,
-    },
-  });
-}
-
 export async function registerSpotifyRequestSuccess(userKey: string): Promise<void> {
   const current = circuitByUser.get(userKey);
   if (!current) return;

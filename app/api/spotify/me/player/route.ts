@@ -1,3 +1,4 @@
+import { spotifyLimitResponse } from "@/lib/spotify/routeError";
 import { spotifyFetch } from "@/lib/spotify/client";
 import { SpotifyFetchError } from "@/lib/spotify/errors";
 import { nextPlayerSyncSeq } from "@/lib/spotify/playerSyncSeq";
@@ -197,27 +198,8 @@ export async function GET(req: NextRequest) {
           },
         });
       }
-      if (error.status === 429) {
-        if (error.code === "QUOTA_EXCEEDED") {
-          return jsonNoStore(
-            {
-              error: "QUOTA_EXCEEDED",
-              message: "Spotify Development Mode quota is exhausted.",
-            },
-            429,
-            { "X-Spotify-Error": "QUOTA_EXCEEDED" }
-          );
-        }
-        const retryAfter =
-          error.retryAfterMs && error.retryAfterMs > 0
-            ? Math.max(1, Math.ceil(error.retryAfterMs / 1000))
-            : null;
-        return jsonNoStore(
-          { error: error.code || "RATE_LIMIT", ...(retryAfter ? { retryAfter } : {}) },
-          429,
-          retryAfter ? { "Retry-After": String(retryAfter) } : undefined
-        );
-      }
+      if (error.status === 429)
+        return spotifyLimitResponse(error, error.code || "RATE_LIMIT");
       return jsonNoStore({ error: "SPOTIFY_UPSTREAM" }, 502);
     }
 
@@ -297,17 +279,7 @@ export async function PUT(req: NextRequest) {
         if (error instanceof SpotifyFetchError) {
           if (error.status === 401) return jsonNoStore({ error: "UNAUTHENTICATED" }, 401);
           if (error.status === 403) return jsonNoStore({ error: "FORBIDDEN" }, 403);
-          if (error.status === 429) {
-            const retryAfter =
-              error.retryAfterMs && error.retryAfterMs > 0
-                ? Math.max(1, Math.ceil(error.retryAfterMs / 1000))
-                : null;
-            return jsonNoStore(
-              { error: "RATE_LIMIT", ...(retryAfter ? { retryAfter } : {}) },
-              429,
-              retryAfter ? { "Retry-After": String(retryAfter) } : undefined
-            );
-          }
+          if (error.status === 429) return spotifyLimitResponse(error);
           return jsonNoStore({ error: "SPOTIFY_UPSTREAM" }, 502);
         }
         if (String(error).includes("UserNotAuthenticated")) {
@@ -335,17 +307,7 @@ export async function PUT(req: NextRequest) {
       if (error.status === 401) return jsonNoStore({ error: "UNAUTHENTICATED" }, 401);
       if (error.status === 403) return jsonNoStore({ error: "FORBIDDEN" }, 403);
       if (error.status === 404) return jsonNoStore({ error: "DEVICE_NOT_FOUND" }, 404);
-      if (error.status === 429) {
-        const retryAfter =
-          error.retryAfterMs && error.retryAfterMs > 0
-            ? Math.max(1, Math.ceil(error.retryAfterMs / 1000))
-            : null;
-        return jsonNoStore(
-          { error: "RATE_LIMIT", ...(retryAfter ? { retryAfter } : {}) },
-          429,
-          retryAfter ? { "Retry-After": String(retryAfter) } : undefined
-        );
-      }
+      if (error.status === 429) return spotifyLimitResponse(error);
       return jsonNoStore({ error: "SPOTIFY_UPSTREAM" }, 502);
     }
     if (String(error).includes("UserNotAuthenticated")) {

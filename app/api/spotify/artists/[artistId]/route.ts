@@ -3,7 +3,6 @@ import { artists, trackArtists } from "@/lib/db/schema";
 import { eq, sql } from "drizzle-orm";
 import { requireAppUser, jsonNoStore, jsonPrivateCache } from "@/lib/api/guards";
 import { spotifyFetch } from "@/lib/spotify/client";
-import { SpotifyFetchError } from "@/lib/spotify/errors";
 import { upsertArtist } from "@/lib/db/queries";
 import type { SpotifyRequestPriority } from "@/lib/spotify/requestPriority";
 
@@ -82,40 +81,12 @@ async function fetchArtistFromSpotify(
   };
 }
 
-function isRetryableFetchError(error: unknown) {
-  if (!(error instanceof SpotifyFetchError)) return false;
-  return (
-    error.status === 429 ||
-    error.status === 500 ||
-    error.status === 502 ||
-    error.status === 503 ||
-    error.status === 504
-  );
-}
-
-async function fetchArtistWithOneRetry(
-  artistId: string,
-  options?: { priority?: SpotifyRequestPriority; bypassCache?: boolean }
-) {
-  try {
-    return await fetchArtistFromSpotify(artistId, options);
-  } catch (error) {
-    if (!isRetryableFetchError(error)) return null;
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    try {
-      return await fetchArtistFromSpotify(artistId, options);
-    } catch {
-      return null;
-    }
-  }
-}
-
 async function enrichArtistIfNeeded(
   artistId: string,
   options?: { priority?: SpotifyRequestPriority; bypassCache?: boolean }
 ) {
   try {
-    return await fetchArtistWithOneRetry(artistId, options);
+    return await fetchArtistFromSpotify(artistId, options);
   } catch {
     return null;
   }

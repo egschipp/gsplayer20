@@ -1,3 +1,4 @@
+import { spotifyLimitResponse } from "@/lib/spotify/routeError";
 import { NextResponse } from "next/server";
 import { requireAppUser } from "@/lib/api/guards";
 import { spotifyFetch } from "@/lib/spotify/client";
@@ -36,9 +37,7 @@ export async function GET(req: Request) {
       if (error.status === 403) {
         return NextResponse.json({ error: "FORBIDDEN" }, { status: 403 });
       }
-      if (error.status === 429) {
-        return NextResponse.json({ error: "RATE_LIMIT" }, { status: 429 });
-      }
+      if (error.status === 429) return spotifyLimitResponse(error);
       return NextResponse.json({ error: "SPOTIFY_UPSTREAM" }, { status: 502 });
     }
 

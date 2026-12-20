@@ -205,6 +205,7 @@ type TrackPageLoadResult = {
   nextCursor: string | null;
   totalCount: number | null;
   retryAfterMs: number | null;
+  quotaExceeded?: boolean;
   reason: TrackPageLoadReason;
   cursorUsed: string | null;
   sourceLabel: "playlist" | "liked" | "artist" | "unknown";
@@ -273,6 +274,7 @@ export default function PlaylistBrowser() {
   const loadingMoreTracksRef = useRef(false);
   const tracksRef = useRef<TrackRow[]>([]);
   const nextCursorRef = useRef<string | null>(null);
+  const trackPageBackoffUntilRef = useRef(0);
   const activeTrackHydrationInFlightRef = useRef(false);
   const activeTrackHydrationTargetRef = useRef<string | null>(null);
   const activeTrackHydrationMetricsRef = useRef({
@@ -2509,6 +2511,7 @@ export default function PlaylistBrowser() {
           nextCursor: cursor,
           totalCount: null,
           retryAfterMs,
+          quotaExceeded: res.headers.get("X-Spotify-Error") === "QUOTA_EXCEEDED",
           reason,
           cursorUsed: cursor,
           sourceLabel: source.sourceLabel,
@@ -2539,7 +2542,12 @@ export default function PlaylistBrowser() {
       reason: TrackPageLoadReason = "scroll"
     ): Promise<TrackPageLoadResult | null> => {
       const cursor = nextCursorRef.current;
-      if (!cursor || loadingMoreTracksRef.current) return null;
+      if (
+        !cursor ||
+        loadingMoreTracksRef.current ||
+        Date.now() < trackPageBackoffUntilRef.current
+      )
+        return null;
       if (mode === "playlists" && !selectedPlaylist?.id) return null;
       if (mode === "playlists" && selectedPlaylist?.type === "all_music") return null;
       if (mode === "artists" && !selectedArtist?.id) return null;
@@ -2550,10 +2558,22 @@ export default function PlaylistBrowser() {
       setLoadingMoreTracks(true);
       try {
         const page = await fetchTrackRowsPage(cursor, reason);
+        if (page.status === 429) {
+          trackPageBackoffUntilRef.current = Math.max(
+            trackPageBackoffUntilRef.current,
+            Date.now() + (page.retryAfterMs ?? 5_000)
+          );
+        }
         if (requestVersion !== tracksLoadVersionRef.current) return page;
         if (!page.ok) {
           if (page.status > 0) {
-            const mapped = mapSpotifyApiError(page.status, "Tracks laden lukt nu niet.");
+            const mapped = page.quotaExceeded
+              ? {
+                  message:
+                    "Deze Spotify-functie is tijdelijk niet beschikbaar door het Personal-quotum.",
+                  authRequired: false,
+                }
+              : mapSpotifyApiError(page.status, "Tracks laden lukt nu niet.");
             setAuthRequired(Boolean(mapped.authRequired));
             if (reason === "active_track_hydration" || reason === "active_track_retry") {
               setActiveTrackHydrationError(mapped.message);
@@ -2716,6 +2736,8 @@ export default function PlaylistBrowser() {
           // non-blocking hint lookup
         }
       }
+      let rateLimitRetries = 0;
+      let stoppedByLimit = false;
       while (!cancelled && attempts < maxAttempts) {
         const currentRows = tracksRef.current;
         const alreadyVisible = currentRows.some((track) =>
@@ -2738,11 +2760,15 @@ export default function PlaylistBrowser() {
         }
         attempts += 1;
         if (!page.ok) {
-          if (page.status === 429 && (page.retryAfterMs ?? 0) > 0) {
-            const retryDelay = Math.min(4000, Math.max(250, page.retryAfterMs ?? 0));
-            if (!cancelled) {
-              setActiveTrackHydrationRetryAfterMs(retryDelay);
-            }
+          const retryDelay = page.retryAfterMs ?? 5_000;
+          stoppedByLimit = page.status === 429;
+          if (
+            stoppedByLimit &&
+            !page.quotaExceeded &&
+            retryDelay <= 5_000 &&
+            rateLimitRetries < 3
+          ) {
+            rateLimitRetries += 1;
             await sleep(retryDelay);
             continue;
           }
@@ -2760,7 +2786,8 @@ export default function PlaylistBrowser() {
         setActiveTrackHydrationError(null);
       } else {
         activeTrackHydrationMetricsRef.current.failed += 1;
-        setActiveTrackHydrationError("Active track not found in the loaded list yet.");
+        if (!stoppedByLimit)
+          setActiveTrackHydrationError("Active track not found in the loaded list yet.");
       }
       setActiveTrackHydrating(false);
       setActiveTrackHydrationRetryAfterMs(null);
@@ -3127,6 +3154,10 @@ export default function PlaylistBrowser() {
           setError("Ontbrekende Spotify-rechten. Koppel Spotify opnieuw.");
         } else if (message.includes("_401_") || message.includes("UNAUTHENTICATED")) {
           setError("Spotify-sessie verlopen. Koppel Spotify opnieuw.");
+        } else if (message.includes("QUOTA_EXCEEDED")) {
+          setError(
+            "Deze Spotify-functie is tijdelijk niet beschikbaar door het Personal-quotum."
+          );
         } else if (message.includes("_429_") || message.includes("RATE_LIMIT")) {
           setError("Spotify rate limit bereikt. Probeer zo opnieuw.");
         } else {
@@ -3261,6 +3292,10 @@ export default function PlaylistBrowser() {
           setError("Ontbrekende Spotify-rechten. Koppel Spotify opnieuw.");
         } else if (message.includes("_401_") || message.includes("UNAUTHENTICATED")) {
           setError("Spotify-sessie verlopen. Koppel Spotify opnieuw.");
+        } else if (message.includes("QUOTA_EXCEEDED")) {
+          setError(
+            "Deze Spotify-functie is tijdelijk niet beschikbaar door het Personal-quotum."
+          );
         } else if (message.includes("_429_") || message.includes("RATE_LIMIT")) {
           setError("Spotify rate limit bereikt. Probeer zo opnieuw.");
         } else {

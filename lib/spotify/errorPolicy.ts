@@ -1,3 +1,5 @@
+import { classifySpotify429 } from "../../worker/spotifyRateLimit.cjs";
+
 export function classifySpotifyErrorCode(
   status: number,
   body: string,
@@ -24,21 +26,7 @@ export function classifySpotifyErrorCode(
     if (endpointGroup === "me_player_devices") return "NO_CONNECT_DEVICE";
     return "NOT_FOUND";
   }
-  if (status === 429) {
-    try {
-      const parsed = JSON.parse(body) as {
-        reason?: unknown;
-        error?: { reason?: unknown };
-      };
-      const reason = parsed?.reason ?? parsed?.error?.reason;
-      if (String(reason || "").toUpperCase() === "QUOTA_EXCEEDED") {
-        return "QUOTA_EXCEEDED";
-      }
-    } catch {
-      // Spotify can return a non-JSON rate-limit body.
-    }
-    return "RATE_LIMIT";
-  }
+  if (status === 429) return classifySpotify429(body);
   if (status >= 500) return "SPOTIFY_UPSTREAM";
   return "SPOTIFY_REQUEST_FAILED";
 }

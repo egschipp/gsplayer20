@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": false,
+    "allowJs": true,
     "outDir": ".test-dist",
     "module": "commonjs",
     "moduleResolution": "node",
@@ -47,7 +48,8 @@
     "app/components/monitoring/presentation.test.ts",
     "app/components/monitoring/statusPresentation.ts",
     "app/components/monitoring/statusPresentation.test.ts",
-    "types/**/*.d.ts"
+    "types/**/*.d.ts",
+    "worker/spotifyRateLimit.cjs"
   ],
   "exclude": ["node_modules", ".next", "src/features/**/routes/**/*.ts"]
 }

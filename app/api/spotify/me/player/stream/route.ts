@@ -150,18 +150,21 @@ export async function GET(req: Request) {
           return null;
         } catch (error) {
           if (error instanceof SpotifyFetchError) {
-            writeEvent("error", {
+            writeEvent("spotify-error", {
               code:
                 error.status === 401
                   ? "UNAUTHENTICATED"
                   : error.status === 403
                     ? "FORBIDDEN"
                     : error.status === 429
-                      ? "RATE_LIMIT"
+                      ? error.code === "QUOTA_EXCEEDED"
+                        ? error.code
+                        : "RATE_LIMIT"
                       : error.status === 404
                         ? "NO_ACTIVE_PLAYER"
                         : "SPOTIFY_UPSTREAM",
               status: error.status,
+              retryAfterMs: error.retryAfterMs,
               at: Date.now(),
             });
             if (error.status === 401 || error.status === 403) {
@@ -170,12 +173,12 @@ export async function GET(req: Request) {
             if (error.status === 429) {
               return Math.max(
                 STREAM_POLL_RATE_LIMIT_FALLBACK_MS,
-                Math.min(15_000, Math.floor(error.retryAfterMs ?? 0))
+                error.retryAfterMs ?? 0
               );
             }
             return null;
           }
-          writeEvent("error", { code: "STREAM_FAILED", at: Date.now() });
+          writeEvent("spotify-error", { code: "STREAM_FAILED", at: Date.now() });
           return null;
         }
       };
@@ -189,6 +192,7 @@ export async function GET(req: Request) {
               ? STREAM_POLL_PLAYING_MS
               : STREAM_POLL_IDLE_MS;
         if (pollTimer) clearTimeout(pollTimer);
+        if (resolvedDelay >= 120_000) return;
         pollTimer = setTimeout(async () => {
           if (closed) return;
           if (pollInFlight) {

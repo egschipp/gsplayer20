@@ -1,3 +1,4 @@
+import { spotifyLimitResponse } from "@/lib/spotify/routeError";
 import { spotifyFetch } from "@/lib/spotify/client";
 import { rateLimitResponse, jsonNoStore, requireAppUser } from "@/lib/api/guards";
 import { SpotifyFetchError } from "@/lib/spotify/errors";
@@ -52,7 +53,7 @@ export async function GET(req: Request) {
     if (error instanceof SpotifyFetchError) {
       if (error.status === 401) return jsonNoStore({ error: "UNAUTHENTICATED" }, 401);
       if (error.status === 403) return jsonNoStore({ error: "FORBIDDEN" }, 403);
-      if (error.status === 429) return jsonNoStore({ error: "RATE_LIMIT" }, 429);
+      if (error.status === 429) return spotifyLimitResponse(error);
       return jsonNoStore({ error: "SPOTIFY_UPSTREAM" }, 502);
     }
 

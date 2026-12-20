@@ -7,7 +7,7 @@ import { PlayerProvider } from "@/lib/playback/PlayerProvider";
 
 const title = "Georgies Player";
 const description = "Persoonlijke muziekspeler met Spotify-integratie";
-const previewImage = "/georgies-player-logo.png";
+const previewImage = "/georgies-player-social.png?v=6";
 
 export const metadata: Metadata = {
   metadataBase: new URL(
@@ -17,21 +17,21 @@ export const metadata: Metadata = {
   ),
   title,
   description,
-  manifest: "/site.webmanifest?v=5",
+  manifest: "/site.webmanifest?v=6",
   icons: {
     icon: [
-      { url: "/favicon.ico?v=5" },
-      { url: "/favicon-16x16.png?v=5", sizes: "16x16", type: "image/png" },
-      { url: "/favicon-32x32.png?v=5", sizes: "32x32", type: "image/png" },
+      { url: "/favicon.ico?v=6" },
+      { url: "/favicon-16x16.png?v=6", sizes: "16x16", type: "image/png" },
+      { url: "/favicon-32x32.png?v=6", sizes: "32x32", type: "image/png" },
     ],
-    apple: [{ url: "/apple-touch-icon.png?v=5", sizes: "180x180", type: "image/png" }],
+    apple: [{ url: "/apple-touch-icon.png?v=6", sizes: "180x180", type: "image/png" }],
   },
   openGraph: {
     title,
     description,
-    images: [{ url: previewImage, width: 512, height: 512, alt: title }],
+    images: [{ url: previewImage, width: 1200, height: 630, alt: title }],
   },
-  twitter: { card: "summary", title, description, images: [previewImage] },
+  twitter: { card: "summary_large_image", title, description, images: [previewImage] },
 };
 
 export const viewport: Viewport = {

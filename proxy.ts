@@ -123,7 +123,8 @@ function isPublicPath(pathname: string) {
     pathname.startsWith("/favicon") ||
     pathname.startsWith("/icon-") ||
     pathname.startsWith("/apple-touch-icon") ||
-    pathname === "/georgies-player-logo.png" ||
+    pathname === "/georgies-player-logo-wide.png" ||
+    pathname === "/georgies-player-social.png" ||
     pathname.startsWith("/site.webmanifest")
   ) {
     return true;

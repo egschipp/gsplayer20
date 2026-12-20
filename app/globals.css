@@ -466,10 +466,9 @@ header.panel {
 }
 
 .login-logo {
-  width: 160px;
+  width: min(100%, 290px);
   height: auto;
   margin: 0 auto;
-  border-radius: 16px;
 }
 
 .login-title {
@@ -718,11 +717,10 @@ a:focus-visible {
 }
 
 .library-logo {
-  width: 96px;
+  width: min(100%, 240px);
   height: auto;
   margin: 0 0 14px;
   display: block;
-  border-radius: 10px;
 }
 
 .status-grid {

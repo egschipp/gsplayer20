@@ -54,10 +54,11 @@ export default function LoginPage() {
     <main id="main-content" tabIndex={-1} className="login-shell">
       <div className="login-card">
         <Image
-          src="/georgies-player-logo.png"
+          src="/georgies-player-logo-wide.png"
           alt="Georgies Player"
-          width={160}
-          height={160}
+          width={1160}
+          height={402}
+          sizes="(max-width: 450px) 72vw, 290px"
           className="login-logo"
           preload
         />

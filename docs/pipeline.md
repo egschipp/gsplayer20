@@ -30,6 +30,13 @@ Both services run with the host deployment UID/GID, no Linux capabilities,
 tmpfs. The SQLite `/data` bind mount is the only persistent writable location. The web
 port is bound to loopback and the trusted reverse proxy supplies the external route.
 
+For rapid hobby-project iterations, the **Fast Production Deploy** workflow can be
+started manually from a selected branch with its production confirmation enabled. It
+skips the full CI suite and Trivy scan, but still builds the ARM64 image, validates the
+encryption key, and waits for the web and worker health checks. It replaces the same
+live production containers, so unverified changes and database migrations affect real
+users and data. Normal pushes to `main` keep using the full validation and scan pipeline.
+
 ## Maintenance and rollback
 
 Weekly maintenance creates a SQLite online backup before pruning Docker artifacts and

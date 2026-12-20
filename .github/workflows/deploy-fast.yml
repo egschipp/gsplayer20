@@ -1,0 +1,31 @@
+name: Fast Production Deploy
+run-name: >-
+  ${{
+    inputs.confirm_production_deploy &&
+    format('Fast production deploy from {0} by {1}', github.ref_name, github.actor) ||
+    format('Fast production deploy cancelled by {0}', github.actor)
+  }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_production_deploy:
+        description: Deploy this branch to the live Raspberry Pi without the full test and scan suite
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  fast-deploy:
+    if: inputs.confirm_production_deploy
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      fast_deploy: true
+    secrets: inherit

@@ -54,12 +54,12 @@ export default function LoginPage() {
     <main id="main-content" tabIndex={-1} className="login-shell">
       <div className="login-card">
         <Image
-          src="/georgies-player.svg"
+          src="/georgies-player-logo.png"
           alt="Georgies Player"
           width={160}
           height={160}
           className="login-logo"
-          priority
+          preload
         />
         <h1 className="login-title">Georgies Player</h1>
         <p className="text-subtle">Voer je pincode in om door te gaan.</p>

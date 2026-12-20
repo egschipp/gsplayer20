@@ -541,12 +541,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 className={`library-sticky player-shell${showPlayerShell ? "" : " is-logo-only"}`}
               >
                 <Image
-                  src="/georgies-player.svg"
+                  src="/georgies-player-logo.png"
                   alt="Georgies Player"
-                  width={240}
-                  height={80}
+                  width={96}
+                  height={96}
                   className="library-logo"
-                  priority
+                  loading="eager"
                 />
                 <div
                   className={`player-runtime-slot${showPlayerShell ? "" : " is-route-hidden"}`}

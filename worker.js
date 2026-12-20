@@ -15,6 +15,7 @@ const {
 const { createTokenCrypto } = require("./worker/tokenCrypto.cjs");
 const {
   createSpotifyRequestBudget,
+  getSpotifyRequestCost,
   parseRetryAfterMs,
   readSpotify429,
 } = require("./worker/spotifyRateLimit.cjs");
@@ -38,8 +39,7 @@ const JOB_LEASE_MS = Number(process.env.WORKER_JOB_LEASE_MS || "90000");
 const JOB_LEASE_HEARTBEAT_MS = Number(
   process.env.WORKER_JOB_LEASE_HEARTBEAT_MS || "15000"
 );
-const SCHEDULE_INTERVAL_MS = Number(process.env.SYNC_SCHEDULE_MS || "600000");
-const MIN_SYNC_INTERVAL_MS = Number(process.env.SYNC_MIN_INTERVAL_MS || "1800000");
+const BACKGROUND_START_DELAY_MS = 60_000;
 const RECENTLY_PLAYED_RETENTION_DAYS = Number(
   process.env.RECENTLY_PLAYED_RETENTION_DAYS || "90"
 );
@@ -92,7 +92,7 @@ const hasMigrationTable = db
 const migration = hasMigrationTable
   ? db
       .prepare("SELECT id FROM schema_migrations WHERE id = ?")
-      .get("0004_spotify_2026_identity_and_metadata")
+      .get("0005_spotify_dispatch_and_sync")
   : null;
 if (!migration) {
   throw new Error("Database migrations are missing; run npm run db:migrate first");
@@ -142,19 +142,28 @@ async function refreshAccessToken(refreshToken) {
 
 async function spotifyGet(accessToken, url) {
   const res = await withLimiter(async () => {
-    const slot = await spotifyBudget.waitForSlot("background");
+    const slot = await spotifyBudget.waitForSlot(
+      "background",
+      getSpotifyRequestCost(url)
+    );
     if (!slot.allowed) throw spotifyLimitError(slot.reason, slot.retryAfterMs, true);
 
-    const response = await fetchWithTimeout(url, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (response.status === 429) {
-      const body = await response.text().catch(() => "");
-      const limit = readSpotify429(body, response.headers.get("retry-after"));
-      spotifyBudget.block(limit);
-      throw spotifyLimitError(limit.reason, limit.retryAfterMs);
+    try {
+      const response = await fetchWithTimeout(url, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (response.status === 429) {
+        const body = await response.text().catch(() => "");
+        const limit = readSpotify429(body, response.headers.get("retry-after"));
+        spotifyBudget.block(limit);
+        throw spotifyLimitError(limit.reason, limit.retryAfterMs);
+      }
+      return response;
+    } finally {
+      slot.release();
     }
-    return response;
   });
 
   if (!res.ok) {
@@ -374,17 +383,6 @@ const statements = {
      SET album_id=?, album_name=?, album_release_date=?, album_release_year=?, album_image_url=?, metadata_checked_at=?, updated_at=?
      WHERE track_id=?`
   ),
-  getUsers: db.prepare(`SELECT id FROM users`),
-  countJobsByType: db.prepare(
-    `SELECT count(*) as c
-     FROM jobs
-     WHERE user_id=? AND type=? AND status IN ('queued','running')`
-  ),
-  getSyncState: db.prepare(
-    `SELECT status, last_successful_at as lastSuccessfulAt
-     FROM sync_state
-     WHERE user_id=? AND resource=?`
-  ),
   upsertArtist: db.prepare(
     `INSERT INTO artists (artist_id, name, genres, popularity, followers_total, image_url, metadata_checked_at, updated_at)
      VALUES (@artist_id, @name, @genres, @popularity, @followers_total, @image_url, @metadata_checked_at, @updated_at)
@@ -443,8 +441,9 @@ const statements = {
     `DELETE FROM playlist_items WHERE playlist_id=? AND sync_run_id != ?`
   ),
   enqueueJob: db.prepare(
-    `INSERT INTO jobs (id, user_id, type, payload, run_after, status, attempts, created_at, updated_at)
-     VALUES (@id, @user_id, @type, @payload, @run_after, @status, 0, @created_at, @updated_at)`
+    `INSERT INTO jobs (id, user_id, type, payload, sync_key, run_after, status, attempts, created_at, updated_at)
+     VALUES (@id, @user_id, @type, @payload, @sync_key, @run_after, @status, 0, @created_at, @updated_at)
+     ON CONFLICT DO NOTHING`
   ),
   upsertSyncState: db.prepare(
     `INSERT INTO sync_state (user_id, resource, status, cursor_offset, cursor_limit, last_successful_at, retry_after_at, failure_count, last_error_code, updated_at)
@@ -483,7 +482,7 @@ const statements = {
   ),
   purgeRecentlyPlayed: db.prepare("DELETE FROM user_recently_played WHERE played_at < ?"),
   purgeFinishedJobs: db.prepare(
-    "DELETE FROM jobs WHERE status IN ('done', 'error') AND updated_at < ?"
+    "DELETE FROM jobs WHERE status IN ('done', 'error', 'superseded') AND updated_at < ?"
   ),
   clearTrackImageBlobs: db.prepare(
     "UPDATE tracks SET album_image_blob=NULL, album_image_mime=NULL WHERE album_image_blob IS NOT NULL"
@@ -662,6 +661,7 @@ const writePlaylistsPage = db.transaction((items, userId, now) => {
         id: crypto.randomUUID(),
         user_id: userId,
         type: "SYNC_PLAYLIST_ITEMS",
+        sync_key: `SYNC_PLAYLIST_ITEMS:${item.id}:${item.snapshot_id || ""}`,
         payload,
         run_after: Date.now(),
         status: "queued",
@@ -1292,46 +1292,6 @@ async function syncCovers(job) {
   return { done: false, nextCursor: lastId };
 }
 
-function enqueueMaintenanceJobs(userId) {
-  const jobs = [
-    {
-      type: "SYNC_TRACK_METADATA",
-      delayMs: 1000,
-      payload: { limit: 50, maxBatches: 30, cursor: "" },
-      enabled: true,
-    },
-    {
-      type: "SYNC_ARTISTS",
-      delayMs: 1500,
-      payload: { limit: 50, maxBatches: 30, cursor: "" },
-      enabled: true,
-    },
-    {
-      type: "SYNC_COVERS",
-      delayMs: 2000,
-      payload: { limit: 50, maxBatches: 30, cursor: "" },
-      enabled: SPOTIFY_CACHE_COVER_BLOBS,
-    },
-  ];
-  for (const job of jobs) {
-    if (!job.enabled) continue;
-    const existing = statements.countJobsByType.get(userId, job.type);
-    if (existing && existing.c > 0) continue;
-    const now = Date.now();
-    statements.enqueueJob.run({
-      id: crypto.randomUUID(),
-      user_id: userId,
-      type: job.type,
-      payload: JSON.stringify(job.payload),
-      run_after: now + job.delayMs,
-      status: "queued",
-      created_at: now,
-      updated_at: now,
-    });
-  }
-}
-
-let lastScheduledAt = 0;
 let lastMaintenanceAt = 0;
 
 function runMaintenance(now) {
@@ -1346,109 +1306,6 @@ function runMaintenance(now) {
     statements.clearTrackImageBlobs.run();
   }
   db.pragma("wal_checkpoint(PASSIVE)");
-}
-
-function schedulePeriodicSync() {
-  const now = Date.now();
-  if (now - lastScheduledAt < SCHEDULE_INTERVAL_MS) return;
-  lastScheduledAt = now;
-
-  const users = statements.getUsers.all();
-  for (const user of users) {
-    function shouldEnqueue(resource) {
-      const row = statements.getSyncState.get(user.id, resource);
-      if (!row) return true;
-      if (
-        row.status === "running" ||
-        row.status === "queued" ||
-        row.status === "backoff"
-      ) {
-        return false;
-      }
-      if (row.lastSuccessfulAt && now - row.lastSuccessfulAt < MIN_SYNC_INTERVAL_MS) {
-        return false;
-      }
-      return true;
-    }
-
-    const tracksJobs = statements.countJobsByType.get(user.id, "SYNC_TRACKS_INCREMENTAL");
-    if ((!tracksJobs || tracksJobs.c === 0) && shouldEnqueue("tracks")) {
-      statements.enqueueJob.run({
-        id: crypto.randomUUID(),
-        user_id: user.id,
-        type: "SYNC_TRACKS_INCREMENTAL",
-        payload: JSON.stringify({ limit: 50, maxPagesPerRun: 5 }),
-        run_after: Date.now(),
-        status: "queued",
-        created_at: Date.now(),
-        updated_at: Date.now(),
-      });
-      statements.upsertSyncState.run({
-        user_id: user.id,
-        resource: "tracks",
-        status: "queued",
-        cursor_offset: null,
-        cursor_limit: null,
-        last_successful_at: null,
-        retry_after_at: null,
-        failure_count: 0,
-        last_error_code: null,
-        updated_at: Date.now(),
-      });
-    }
-
-    const playlistJobs = statements.countJobsByType.get(user.id, "SYNC_PLAYLISTS");
-    if ((!playlistJobs || playlistJobs.c === 0) && shouldEnqueue("playlists")) {
-      statements.enqueueJob.run({
-        id: crypto.randomUUID(),
-        user_id: user.id,
-        type: "SYNC_PLAYLISTS",
-        payload: JSON.stringify({ limit: 50, maxPagesPerRun: 10 }),
-        run_after: Date.now(),
-        status: "queued",
-        created_at: Date.now(),
-        updated_at: Date.now(),
-      });
-      statements.upsertSyncState.run({
-        user_id: user.id,
-        resource: "playlists",
-        status: "queued",
-        cursor_offset: null,
-        cursor_limit: null,
-        last_successful_at: null,
-        retry_after_at: null,
-        failure_count: 0,
-        last_error_code: null,
-        updated_at: Date.now(),
-      });
-    }
-
-    const artistJobs = statements.countJobsByType.get(user.id, "SYNC_ARTISTS");
-    if ((!artistJobs || artistJobs.c === 0) && shouldEnqueue("artists")) {
-      statements.enqueueJob.run({
-        id: crypto.randomUUID(),
-        user_id: user.id,
-        type: "SYNC_ARTISTS",
-        payload: JSON.stringify({ limit: 50, maxBatches: 10, cursor: "" }),
-        run_after: Date.now(),
-        status: "queued",
-        created_at: Date.now(),
-        updated_at: Date.now(),
-      });
-      statements.upsertSyncState.run({
-        user_id: user.id,
-        resource: "artists",
-        status: "queued",
-        cursor_offset: null,
-        cursor_limit: null,
-        last_successful_at: null,
-        retry_after_at: null,
-        failure_count: 0,
-        last_error_code: null,
-        updated_at: Date.now(),
-      });
-    }
-  }
 }
 
 async function handleJob(job) {
@@ -1522,15 +1379,15 @@ async function withJobLease(jobId, run) {
 }
 
 async function runLoop() {
+  await sleep(BACKGROUND_START_DELAY_MS);
   while (true) {
     const now = Date.now();
     runMaintenance(now);
-    const block = spotifyBudget.getBlock(now);
+    const block = spotifyBudget.getNextBackgroundSlot(now);
     if (block) {
-      await sleep(Math.min(block.retryAfterMs, 2_000));
+      await sleep(Math.min(block.retryAfterMs, 30_000));
       continue;
     }
-    schedulePeriodicSync();
     const leaseExpiresAt = now + JOB_LEASE_MS;
     let reclaimed = false;
     let job = statements.claimQueuedJob.get(now, workerId, leaseExpiresAt, now, now);
@@ -1589,9 +1446,6 @@ async function runLoop() {
         );
       } else {
         statements.markJobDone.run(Date.now(), job.id);
-        if (job.type === "SYNC_PLAYLISTS" || job.type === "SYNC_PLAYLIST_ITEMS") {
-          enqueueMaintenanceJobs(job.user_id);
-        }
       }
     } catch (error) {
       const resource = getResourceForJob(job);

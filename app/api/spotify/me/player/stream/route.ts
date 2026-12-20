@@ -9,12 +9,12 @@ export const runtime = "nodejs";
 const STREAM_MAX_PER_USER = 3;
 const STREAM_COUNTER_TTL_MS = 130_000;
 const STREAM_POLL_PLAYING_MS = Math.max(
-  1_500,
-  Number(process.env.SPOTIFY_PLAYER_STREAM_PLAYING_POLL_MS || "2500")
+  20_000,
+  Number(process.env.SPOTIFY_PLAYER_STREAM_PLAYING_POLL_MS || "20000")
 );
 const STREAM_POLL_IDLE_MS = Math.max(
   STREAM_POLL_PLAYING_MS,
-  Number(process.env.SPOTIFY_PLAYER_STREAM_IDLE_POLL_MS || "5000")
+  Number(process.env.SPOTIFY_PLAYER_STREAM_IDLE_POLL_MS || "30000")
 );
 const STREAM_POLL_RATE_LIMIT_FALLBACK_MS = 5_000;
 
@@ -142,7 +142,7 @@ export async function GET(req: Request) {
             userLevel: true,
             correlationId,
             priority: "foreground",
-            cacheTtlMs: 0,
+            cacheTtlMs: 1_500,
             dedupeWindowMs: 1_000,
           });
           lastIsPlaying = Boolean(data?.is_playing);

@@ -5454,3 +5454,81 @@ details[open] > .details-summary::after {
 .skip-link:focus {
   transform: translateY(0);
 }
+
+.nav-spotify-limits {
+  position: relative;
+}
+
+.nav-spotify-limits summary {
+  display: grid;
+  gap: 2px;
+  line-height: 1.2;
+  cursor: pointer;
+  list-style: none;
+}
+
+.nav-spotify-limits summary::-webkit-details-marker {
+  display: none;
+}
+
+.nav-spotify-limits summary span:first-child {
+  font-weight: 700;
+}
+
+.spotify-limits-panel {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(320px, 85vw);
+  background: var(--color-surface, #15211e);
+}
+
+.spotify-limits-panel dl {
+  margin: 0;
+}
+
+.spotify-limits-panel dl div {
+  padding: 6px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.spotify-limits-panel dd {
+  margin: 0;
+}
+
+@media (max-width: 700px) {
+  .nav {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-bottom: 6px;
+  }
+
+  .nav-left,
+  .nav-right {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .nav-left {
+    justify-content: space-between;
+  }
+
+  .nav-link {
+    height: 36px;
+    padding-inline: 8px;
+  }
+
+  .nav-spotify-limits {
+    margin-right: auto;
+  }
+
+  .spotify-limits-panel {
+    right: auto;
+    left: 0;
+  }
+
+  .player-shell-wrap {
+    top: 126px;
+  }
+}

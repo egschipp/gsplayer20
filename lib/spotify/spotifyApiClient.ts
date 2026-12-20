@@ -22,7 +22,11 @@ import {
   type SpotifyRequestPriority,
 } from "@/lib/spotify/requestPriority";
 import { getSpotifyRequestBudget } from "@/lib/spotify/sharedRequestBudget";
-import { parseRetryAfterMs, readSpotify429 } from "../../worker/spotifyRateLimit.cjs";
+import {
+  getSpotifyRequestCost,
+  parseRetryAfterMs,
+  readSpotify429,
+} from "../../worker/spotifyRateLimit.cjs";
 import {
   classifySpotifyErrorCode,
   shouldRetrySpotifyRequest,
@@ -438,7 +442,8 @@ export async function spotifyApiRequest<T>(params: {
   }
   const correlationId = params.correlationId || createCorrelationId();
   const method = String(params.method || "GET").toUpperCase();
-  const timeoutMs = params.timeoutMs ?? 15_000;
+  const timeoutMs = Math.min(20_000, Math.max(1000, params.timeoutMs || 15_000));
+  const requestCost = getSpotifyRequestCost(upstreamUrl, method);
   const maxAttempts = Math.max(
     1,
     Math.min(5, Math.floor(params.maxAttempts ?? DEFAULT_FETCH_MAX_ATTEMPTS))
@@ -549,13 +554,15 @@ export async function spotifyApiRequest<T>(params: {
               priority,
               run: async () => {
                 const budget = getSpotifyRequestBudget();
-                const slot = await budget.waitForSlot(priority);
+                const slot = await budget.waitForSlot(priority, requestCost);
                 if (!slot.allowed) {
                   throw new SpotifyApiError({
-                    status: 429,
+                    status: slot.reason === "SPOTIFY_REQUEST_TOO_LARGE" ? 400 : 429,
                     code: slot.reason,
                     retryAfterMs: slot.retryAfterMs,
-                    retryable: slot.reason !== "QUOTA_EXCEEDED",
+                    retryable:
+                      slot.reason !== "QUOTA_EXCEEDED" &&
+                      slot.reason !== "SPOTIFY_REQUEST_TOO_LARGE",
                     correlationId,
                   });
                 }
@@ -564,6 +571,7 @@ export async function spotifyApiRequest<T>(params: {
                 try {
                   const result = await fetch(params.url, {
                     method,
+                    redirect: "error",
                     headers: {
                       Authorization: `Bearer ${params.accessToken}`,
                       "Content-Type": "application/json",
@@ -579,6 +587,7 @@ export async function spotifyApiRequest<T>(params: {
                   return { result, rateLimit: { ...limit, body } };
                 } finally {
                   clearTimeout(timeout);
+                  slot.release();
                 }
               },
             });

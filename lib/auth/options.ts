@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { NextAuthOptions } from "next-auth";
 import SpotifyProvider from "next-auth/providers/spotify";
 import { requireEnv } from "@/lib/env";
 import { scopeString } from "@/lib/spotify/scopes";
+import { spotifyApiRequest } from "@/lib/spotify/spotifyApiClient";
 import { getOrCreateUser, upsertTokens } from "@/lib/db/queries";
 import { endAuthLog, logAuthEvent } from "@/lib/auth/authLog";
 import { getValidAccessTokenForUser } from "@/lib/spotify/tokenManager";
@@ -76,6 +78,23 @@ export function getAuthOptions(): NextAuthOptions {
             ...(process.env.SPOTIFY_FORCE_CONSENT === "true"
               ? { show_dialog: "true" }
               : {}),
+          },
+        },
+        userinfo: {
+          url: "https://api.spotify.com/v1/me",
+          async request({ tokens }) {
+            if (!tokens.access_token) throw new Error("Missing Spotify access token");
+            const profile = await spotifyApiRequest<Record<string, unknown>>({
+              url: "https://api.spotify.com/v1/me",
+              accessToken: tokens.access_token,
+              userKey: `spotify-oauth:${randomUUID()}`,
+              priority: "foreground",
+              bypassCache: true,
+              dedupeWindowMs: 1,
+              maxAttempts: 1,
+            });
+            if (!profile) throw new Error("Missing Spotify profile");
+            return profile;
           },
         },
         checks: ["pkce", "state"],

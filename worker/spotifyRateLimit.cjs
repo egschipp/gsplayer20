@@ -1,6 +1,37 @@
-const WINDOW_MS = 30_000;
-const MIN_REQUEST_GAP_MS = 250;
+const { randomUUID } = require("node:crypto");
+
+const SECOND = 1000;
+const HOUR = 60 * 60 * SECOND;
+const DAY = 24 * HOUR;
+const DISPATCH_LEASE_MS = 60 * SECOND;
 const QUOTA_EXCEEDED = "QUOTA_EXCEEDED";
+const WINDOWS = [
+  { seconds: 30, total: 12, background: 2 },
+  { seconds: 3600, total: 240, background: 20 },
+  { seconds: 86400, total: 1200, background: 80 },
+];
+const CATALOG_COLLECTIONS = new Set([
+  "albums",
+  "artists",
+  "audiobooks",
+  "episodes",
+  "shows",
+  "tracks",
+]);
+
+function getSpotifyRequestCost(url, method = "GET") {
+  if (method !== "GET") return 1;
+  const { pathname, searchParams } = new URL(url);
+  const collection = /^\/v1\/([^/]+)$/.exec(pathname)?.[1];
+  if (!CATALOG_COLLECTIONS.has(collection)) return 1;
+  return Math.max(
+    1,
+    searchParams
+      .getAll("ids")
+      .flatMap((ids) => ids.split(","))
+      .filter((id) => id.trim()).length
+  );
+}
 
 function parseRetryAfterMs(header, now = Date.now()) {
   const value = header?.trim();
@@ -29,23 +60,43 @@ function classifySpotify429(body) {
 
 function readSpotify429(body, retryAfter) {
   const reason = classifySpotify429(body);
-  const fallbackMs = reason === QUOTA_EXCEEDED ? 15 * 60_000 : 5_000;
+  const fallbackMs = reason === QUOTA_EXCEEDED ? 24 * 60 * 60_000 : 5_000;
   return { reason, retryAfterMs: parseRetryAfterMs(retryAfter) ?? fallbackMs };
 }
 
 function createSpotifyRequestBudget(db) {
-  const rawLimit = Number(process.env.SPOTIFY_APP_REQUESTS_PER_30S || "90");
-  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.floor(rawLimit)) : 90;
-  const backgroundLimit = Math.max(1, Math.floor(limit * 0.65));
+  const localShortLimit = Number(
+    process.env.SPOTIFY_APP_REQUESTS_PER_30S || WINDOWS[0].total
+  );
+  const windows = WINDOWS.map((window, index) => {
+    const total =
+      index === 0 && Number.isFinite(localShortLimit)
+        ? Math.max(1, Math.min(window.total, Math.floor(localShortLimit)))
+        : window.total;
+    return { ...window, total, background: Math.min(total, window.background) };
+  });
   const readState = db.prepare(
     "SELECT blocked_until, reason FROM spotify_rate_state WHERE id=1"
   );
+  const readDispatch = db.prepare(
+    "SELECT expires_at FROM spotify_dispatch_lease WHERE id=1"
+  );
+  const setDispatch = db.prepare(
+    "INSERT OR REPLACE INTO spotify_dispatch_lease (id, owner, expires_at) VALUES (1, ?, ?)"
+  );
+  const clearDispatch = db.prepare("DELETE FROM spotify_dispatch_lease WHERE owner=?");
   const expireEvents = db.prepare(
     "DELETE FROM spotify_request_events WHERE requested_at <= ?"
   );
-  const countEvents = db.prepare(
-    "SELECT count(*) AS count, min(requested_at) AS oldest, max(requested_at) AS latest FROM spotify_request_events"
-  );
+  const readEvents = [false, true].map((background) => {
+    const from = `FROM spotify_request_events WHERE requested_at > ?${background ? " AND source='background'" : ""}`;
+    return {
+      count: db.prepare(`SELECT count(*) AS used ${from}`),
+      newest: db.prepare(
+        `SELECT requested_at ${from} ORDER BY requested_at DESC LIMIT 1 OFFSET ?`
+      ),
+    };
+  });
   const insertEvent = db.prepare(
     "INSERT INTO spotify_request_events (requested_at, source) VALUES (?, ?)"
   );
@@ -72,46 +123,94 @@ function createSpotifyRequestBudget(db) {
     };
   }
 
-  const reserve = db.transaction((source, timestamp) => {
-    const now = timestamp ?? Date.now();
+  function unavailable(source, now, cost) {
     const block = getBlock(now);
     if (block) return block;
-    expireEvents.run(now - WINDOW_MS);
-    const { count, oldest, latest } = countEvents.get();
-    if (count >= (source === "background" ? backgroundLimit : limit)) {
-      return {
-        allowed: false,
-        retryAfterMs: Math.max(1_000, oldest + WINDOW_MS - now),
-        reason: "SPOTIFY_SHARED_BUDGET",
-      };
+    let retryAfterMs = 0;
+    for (const window of windows) {
+      const windowMs = window.seconds * SECOND;
+      const start = now - windowMs;
+      const restrictions =
+        source === "background" ? [window.total, window.background] : [window.total];
+      for (const [index, limit] of restrictions.entries()) {
+        if (cost > limit)
+          return { allowed: false, reason: "SPOTIFY_REQUEST_TOO_LARGE", retryAfterMs: 0 };
+        const releaseAt = readEvents[index].newest.get(start, limit - cost)?.requested_at;
+        if (releaseAt !== undefined)
+          retryAfterMs = Math.max(retryAfterMs, releaseAt + windowMs - now);
+      }
     }
-    if (latest !== null && now - latest < MIN_REQUEST_GAP_MS) {
+    if (retryAfterMs > 0)
+      return { allowed: false, reason: "SPOTIFY_SHARED_BUDGET", retryAfterMs };
+    return null;
+  }
+
+  const reserve = db.transaction((source, timestamp, cost = 1) => {
+    const now = timestamp ?? Date.now();
+    const blocked = unavailable(source, now, cost);
+    if (blocked) return blocked;
+    const dispatch = readDispatch.get();
+    const latest = readEvents[0].newest.get(now - SECOND, 0)?.requested_at;
+    if (dispatch?.expires_at > now || latest !== undefined) {
+      const pacingMs = latest === undefined ? 0 : latest + SECOND - now;
       return {
         allowed: false,
-        retryAfterMs: latest + MIN_REQUEST_GAP_MS - now,
+        retryAfterMs: Math.max(pacingMs, dispatch?.expires_at > now ? 100 : 0),
         reason: "SPOTIFY_SHARED_PACING",
       };
     }
-    insertEvent.run(now, source);
-    return { allowed: true };
+    const lastBackground =
+      source === "background"
+        ? readEvents[1].newest.get(now - 15 * SECOND, 0)?.requested_at
+        : undefined;
+    if (lastBackground !== undefined) {
+      return {
+        allowed: false,
+        retryAfterMs: lastBackground + 15 * SECOND - now,
+        reason: "SPOTIFY_BACKGROUND_PACING",
+      };
+    }
+    expireEvents.run(now - DAY);
+    const owner = randomUUID();
+    setDispatch.run(owner, now + DISPATCH_LEASE_MS);
+    for (let unit = 0; unit < cost; unit += 1) insertEvent.run(now, source);
+    return { allowed: true, release: () => clearDispatch.run(owner) };
   }).immediate;
 
   return {
     reserve,
-    async waitForSlot(source) {
-      const deadline = Date.now() + 1_000;
-      let slot = reserve(source);
+    async waitForSlot(source, cost = 1) {
+      const deadline = Date.now() + 2 * SECOND;
+      let slot = reserve(source, undefined, cost);
       while (
         !slot.allowed &&
         slot.reason === "SPOTIFY_SHARED_PACING" &&
         Date.now() + slot.retryAfterMs <= deadline
       ) {
         await new Promise((resolve) => setTimeout(resolve, slot.retryAfterMs));
-        slot = reserve(source);
+        slot = reserve(source, undefined, cost);
       }
       return slot;
     },
     getBlock,
+    getNextBackgroundSlot: (now = Date.now()) => unavailable("background", now, 1),
+    getStatus: db.transaction((now = Date.now()) => {
+      return {
+        block: getBlock(now),
+        foregroundWait: unavailable("foreground", now, 1),
+        backgroundWait: unavailable("background", now, 1),
+        windows: windows.map(({ seconds, total, background }) => {
+          const start = now - seconds * SECOND;
+          return {
+            seconds,
+            total,
+            background,
+            used: readEvents[0].count.get(start).used,
+            backgroundUsed: readEvents[1].count.get(start).used,
+          };
+        }),
+      };
+    }),
     block({ retryAfterMs, reason, now = Date.now() }) {
       writeBlock.run(now + retryAfterMs, reason, now);
     },
@@ -121,6 +220,7 @@ function createSpotifyRequestBudget(db) {
 module.exports = {
   classifySpotify429,
   createSpotifyRequestBudget,
+  getSpotifyRequestCost,
   parseRetryAfterMs,
   readSpotify429,
 };

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import SpotifyRateLimitStatus from "./SpotifyRateLimitStatus";
 
 export default function MainNav() {
   const pathname = usePathname();
@@ -76,6 +77,7 @@ export default function MainNav() {
         </Link>
       </div>
       <div className="nav-right">
+        <SpotifyRateLimitStatus />
         {appVersion ? (
           <span className="nav-version" aria-label={`Version ${appVersion}`}>
             v{appVersion}

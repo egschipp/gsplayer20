@@ -240,6 +240,7 @@ export const jobs = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     type: text("type").notNull(),
+    syncKey: text("sync_key"),
     payload: text("payload"),
     runAfter: integer("run_after").notNull(),
     status: text("status").notNull(),

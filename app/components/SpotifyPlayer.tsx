@@ -1707,7 +1707,6 @@ export default function SpotifyPlayer({
 
   const spotifyApiFetch = useCallback(
     async (url: string, options?: RequestInit) => {
-      let token = accessTokenRef.current;
       if (Date.now() < rateLimitRef.current.until) return null;
       const method = String(options?.method ?? "GET").toUpperCase();
       const playerApiUrl = parseSpotifyPlayerApiUrl(url);
@@ -1821,7 +1820,7 @@ export default function SpotifyPlayer({
         return "Spotify is currently blocking this playback command.";
       })();
       const chaosLevel = Number(process.env.NEXT_PUBLIC_PLAYBACK_CHAOS ?? "0");
-      if (!token && !playerCommandProxyPayload && !playerProxyUrl) return null;
+      if (!playerCommandProxyPayload && !playerProxyUrl) return null;
       if (isPlaybackCommand && knownPlaybackRestriction) {
         setError(knownPlaybackRestriction);
         return null;
@@ -1862,20 +1861,14 @@ export default function SpotifyPlayer({
                 credentials: "include",
                 signal: controller.signal,
               })
-            : playerCommandProxyPayload
-              ? await fetch("/api/spotify/me/player/command", {
-                  method: "POST",
-                  cache: "no-store",
-                  credentials: "include",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify(playerCommandProxyPayload),
-                  signal: controller.signal,
-                })
-              : await fetch(url, {
-                  ...options,
-                  headers: { Authorization: `Bearer ${token}`, ...options?.headers },
-                  signal: controller.signal,
-                });
+            : await fetch("/api/spotify/me/player/command", {
+                method: "POST",
+                cache: "no-store",
+                credentials: "include",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(playerCommandProxyPayload),
+                signal: controller.signal,
+              });
 
           if (res.status === 429) {
             applySpotifyBackoff(
@@ -1894,13 +1887,6 @@ export default function SpotifyPlayer({
           }
 
           if (res.status === 401) {
-            const refreshed = await refreshClientAccessToken(true);
-            if (refreshed) {
-              token = refreshed;
-              if (attempt < PLAYER_FETCH_MAX_ATTEMPTS) {
-                continue;
-              }
-            }
             setError(getPlayerErrorMessage("UNAUTHENTICATED"));
             return res;
           }
@@ -1986,7 +1972,7 @@ export default function SpotifyPlayer({
 
       return null;
     },
-    [applySpotifyBackoff, emitPlaybackMetric, refreshClientAccessToken]
+    [applySpotifyBackoff, emitPlaybackMetric]
   );
 
   const enqueuePlaybackCommand = useCallback(
@@ -5578,11 +5564,6 @@ export default function SpotifyPlayer({
       const hidden =
         typeof document !== "undefined" && document.visibilityState === "hidden";
       const hasPendingSeek = Boolean(pendingSeekRef.current);
-      const activeDevice = activeDeviceIdRef.current;
-      const sdkDevice = sdkDeviceIdRef.current;
-      const remoteDeviceActive = Boolean(
-        activeDevice && sdkDevice && activeDevice !== sdkDevice
-      );
       const streamFresh =
         enablePlaybackStream && now - lastStreamSnapshotAtRef.current < 5500;
       const inDeviceSwitchBoostWindow = now < deviceSwitchSyncBoostUntilRef.current;
@@ -5607,17 +5588,13 @@ export default function SpotifyPlayer({
         effectiveType === "2g" ||
         effectiveType === "slow-2g" ||
         effectiveType === "3g";
-      let baseDelay = isPlaying ? 3000 : 9000;
-      if (remoteDeviceActive) {
-        baseDelay = streamFresh ? (isPlaying ? 7_500 : 10_000) : isPlaying ? 1800 : 2600;
-      } else if (enablePlaybackStream && streamFresh) {
-        baseDelay = isPlaying ? 12_000 : 16_000;
-      }
+      let baseDelay = isPlaying ? 20_000 : 30_000;
+      if (enablePlaybackStream && streamFresh) baseDelay = 30_000;
       if (inDeviceSwitchBoostWindow) {
         baseDelay = Math.min(baseDelay, isPlaying ? 900 : 1500);
       }
       if (hidden && !hasPendingSeek) {
-        baseDelay = remoteDeviceActive ? 22000 : 30000;
+        baseDelay = 45_000;
       }
       if (hasPendingSeek) {
         baseDelay = 1500;
@@ -5627,7 +5604,7 @@ export default function SpotifyPlayer({
       }
       const base = overrideDelay ?? baseDelay;
       const waitExtra = Math.max(rateLimitRef.current.until - Date.now(), 0);
-      const delay = Math.min(Math.max(Math.min(base, 20_000), waitExtra), 2_147_483_647);
+      const delay = Math.min(Math.max(base, waitExtra), 2_147_483_647);
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
       pollTimerRef.current = setTimeout(poll, delay);
     }

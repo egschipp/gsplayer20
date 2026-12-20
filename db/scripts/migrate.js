@@ -220,4 +220,23 @@ if (!applied.has("0004_spotify_2026_identity_and_metadata")) {
   })();
 }
 
+const dispatchMigration = "0005_spotify_dispatch_and_sync";
+sqlite
+  .transaction(() => {
+    const recorded = sqlite
+      .prepare("SELECT 1 FROM schema_migrations WHERE id=?")
+      .get(dispatchMigration);
+    if (recorded) return;
+    sqlite.exec(
+      fs.readFileSync(
+        path.join(__dirname, "..", "migrations", dispatchMigration + ".sql"),
+        "utf8"
+      )
+    );
+    sqlite
+      .prepare("INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)")
+      .run(dispatchMigration, Date.now());
+  })
+  .immediate();
+
 console.log("Migrations applied");

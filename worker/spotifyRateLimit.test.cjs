@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const Database = require("better-sqlite3");
 const {
   createSpotifyRequestBudget,
+  getSpotifyRequestCost,
   parseRetryAfterMs,
   readSpotify429,
 } = require("./spotifyRateLimit.cjs");
@@ -17,6 +18,7 @@ function openBudgets(t) {
   web.exec(`
     CREATE TABLE spotify_request_events (id INTEGER PRIMARY KEY, requested_at INTEGER NOT NULL, source TEXT NOT NULL);
     CREATE TABLE spotify_rate_state (id INTEGER PRIMARY KEY, blocked_until INTEGER NOT NULL, reason TEXT, updated_at INTEGER NOT NULL);
+    CREATE TABLE spotify_dispatch_lease (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL);
   `);
   const worker = new Database(file);
   t.after(() => {
@@ -24,7 +26,7 @@ function openBudgets(t) {
     web.close();
     fs.rmSync(directory, { recursive: true, force: true });
   });
-  return [createSpotifyRequestBudget(web), createSpotifyRequestBudget(worker)];
+  return [createSpotifyRequestBudget(web), createSpotifyRequestBudget(worker), web];
 }
 
 test("keeps a valid long Retry-After and distinguishes Personal quota errors", () => {
@@ -39,7 +41,7 @@ test("keeps a valid long Retry-After and distinguishes Personal quota errors", (
   assert.equal(readSpotify429("invalid JSON", "invalid header").retryAfterMs, 5000);
   assert.equal(
     readSpotify429('{"error":{"reason":"QUOTA_EXCEEDED"}}', null).retryAfterMs,
-    900_000
+    86_400_000
   );
   assert.equal(
     parseRetryAfterMs("Wed, 21 Oct 2015 07:28:00 GMT", Date.UTC(2015, 9, 21, 7, 27)),
@@ -59,24 +61,72 @@ test("persists quota blocks across connections and keeps the reason during a lat
   assert.equal(web.reserve("foreground", 86_401_000).allowed, true);
 });
 
-test("spaces both processes and leaves room for interactive calls", (t) => {
-  const previous = process.env.SPOTIFY_APP_REQUESTS_PER_30S;
-  process.env.SPOTIFY_APP_REQUESTS_PER_30S = "4";
-  t.after(() => {
-    if (previous === undefined) delete process.env.SPOTIFY_APP_REQUESTS_PER_30S;
-    else process.env.SPOTIFY_APP_REQUESTS_PER_30S = previous;
-  });
+function reserveAndRelease(budget, source, now, cost) {
+  const slot = budget.reserve(source, now, cost);
+  assert.equal(slot.allowed, true, JSON.stringify(slot));
+  slot.release();
+}
+
+test("serializes web and worker dispatch and records a 429 before admitting more requests", (t) => {
   const [web, worker] = openBudgets(t);
-  assert.equal(worker.reserve("background", 1000).allowed, true);
+  const slot = worker.reserve("background", 10_000);
+  assert.equal(slot.allowed, true);
+  assert.equal(web.reserve("foreground", 12_000).reason, "SPOTIFY_SHARED_PACING");
+  worker.block({ reason: "RATE_LIMIT", retryAfterMs: 2000, now: 12_000 });
+  slot.release();
+  assert.equal(web.reserve("foreground", 13_999).reason, "RATE_LIMIT");
+  reserveAndRelease(web, "foreground", 14_000);
+});
+
+test("enforces startup pacing and keeps capacity for foreground requests", (t) => {
+  const [web, worker] = openBudgets(t);
+  reserveAndRelease(worker, "background", 1000);
   assert.deepEqual(web.reserve("foreground", 1100), {
     allowed: false,
     reason: "SPOTIFY_SHARED_PACING",
-    retryAfterMs: 150,
+    retryAfterMs: 900,
   });
-  assert.equal(worker.reserve("background", 1250).allowed, true);
-  assert.equal(worker.reserve("background", 1500).reason, "SPOTIFY_SHARED_BUDGET");
-  assert.equal(web.reserve("foreground", 1500).allowed, true);
-  assert.equal(web.reserve("foreground", 1750).allowed, true);
-  assert.equal(web.reserve("foreground", 2000).reason, "SPOTIFY_SHARED_BUDGET");
-  assert.equal(worker.reserve("background", 31_500).allowed, true);
+  assert.equal(worker.reserve("background", 2000).reason, "SPOTIFY_BACKGROUND_PACING");
+  reserveAndRelease(worker, "background", 16_000);
+  assert.equal(worker.reserve("background", 31_000 - 1).reason, "SPOTIFY_SHARED_BUDGET");
+  reserveAndRelease(web, "foreground", 17_000);
+  reserveAndRelease(worker, "background", 31_000);
+});
+
+test("retains hourly and daily usage across two processes and counts catalog IDs individually", (t) => {
+  const [web, worker, db] = openBudgets(t);
+  const cost = getSpotifyRequestCost(
+    "https://api.spotify.com/v1/tracks?ids=one,two,three"
+  );
+  assert.equal(cost, 3);
+  assert.equal(
+    getSpotifyRequestCost("https://api.spotify.com/v1/me/tracks?ids=one,two"),
+    1
+  );
+  assert.equal(
+    getSpotifyRequestCost("https://api.spotify.com/v1/tracks?ids=one,two", "POST"),
+    1
+  );
+  reserveAndRelease(web, "foreground", 1000, cost);
+  assert.equal(worker.getStatus(1000).windows[0].used, 3);
+  assert.equal(web.reserve("foreground", 2000, 13).reason, "SPOTIFY_REQUEST_TOO_LARGE");
+
+  const insert = db.prepare(
+    "INSERT INTO spotify_request_events (source, requested_at) VALUES (?,?)"
+  );
+  const now = 100_000_000;
+  for (let i = 0; i < 20; i += 1) insert.run("background", now - 60_000);
+  for (let i = 0; i < 1180; i += 1) insert.run("foreground", now - 4_000_000);
+  const status = web.getStatus(now);
+  assert.deepEqual(
+    status.windows.map(({ used, backgroundUsed }) => [used, backgroundUsed]),
+    [
+      [0, 0],
+      [20, 20],
+      [1200, 20],
+    ]
+  );
+  assert.equal(worker.getNextBackgroundSlot(now).reason, "SPOTIFY_SHARED_BUDGET");
+  assert.equal(web.reserve("foreground", now).reason, "SPOTIFY_SHARED_BUDGET");
+  assert.equal(web.reserve("foreground", now).retryAfterMs, 82_400_000);
 });

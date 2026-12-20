@@ -1,7 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/db/client";
-import { jobs, syncState } from "@/lib/db/schema";
-import { and, eq } from "drizzle-orm";
+import { getSqlite } from "@/lib/db/client";
 import { cryptoRandomId } from "@/lib/db/queries";
 import {
   getRequestIp,
@@ -105,57 +103,58 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "INVALID_TYPE" }, { status: 400 });
   }
 
-  const db = getDb();
-  const jobId = cryptoRandomId();
   const normalizedPayload = normalizePayload(type, body?.payload);
   if (normalizedPayload === null) {
     return NextResponse.json({ error: "INVALID_PAYLOAD" }, { status: 400 });
   }
-  const payload = JSON.stringify(normalizedPayload);
 
-  await db.insert(jobs).values({
-    id: jobId,
-    userId: session.appUserId as string,
-    type,
-    payload,
-    runAfter: Date.now(),
-    status: "queued",
-    attempts: 0,
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  });
+  const userId = session.appUserId as string;
+  const playlist = "playlistId" in normalizedPayload ? normalizedPayload : null;
+  const syncKey = playlist
+    ? `${type}:${playlist.playlistId}:${playlist.snapshotId ?? ""}`
+    : type;
+  const resourceByType: Record<string, string> = {
+    SYNC_PLAYLISTS: "playlists",
+    SYNC_ARTISTS: "artists",
+    SYNC_TRACK_METADATA: "track_metadata",
+    SYNC_COVERS: "covers",
+  };
+  const resource = playlist
+    ? `playlist_items:${playlist.playlistId}`
+    : (resourceByType[type] ?? "tracks");
+  const db = getSqlite();
+  const result = db
+    .transaction(() => {
+      const existing = db
+        .prepare(
+          "SELECT id AS jobId, status FROM jobs WHERE user_id=? AND sync_key=? AND status IN ('queued','running')"
+        )
+        .get(userId, syncKey) as { jobId: string; status: string } | undefined;
+      if (existing) return existing;
 
-  await db
-    .insert(syncState)
-    .values({
-      userId: session.appUserId as string,
-      resource:
-        type === "SYNC_PLAYLISTS"
-          ? "playlists"
-          : type === "SYNC_PLAYLIST_ITEMS"
-            ? "playlist_items"
-            : type === "SYNC_ARTISTS"
-              ? "artists"
-              : type === "SYNC_COVERS"
-                ? "covers"
-                : "tracks",
-      status: "queued",
-      cursorOffset: null,
-      cursorLimit: null,
-      lastSuccessfulAt: null,
-      retryAfterAt: null,
-      failureCount: 0,
-      lastErrorCode: null,
-      updatedAt: Date.now(),
+      const jobId = cryptoRandomId();
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO jobs (id, user_id, type, sync_key, payload, run_after, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`
+      ).run(
+        jobId,
+        userId,
+        type,
+        syncKey,
+        JSON.stringify(normalizedPayload),
+        now,
+        now,
+        now
+      );
+      db.prepare(
+        `INSERT INTO sync_state (user_id, resource, status, updated_at)
+      VALUES (?, ?, 'queued', ?)
+      ON CONFLICT(user_id, resource) DO UPDATE SET
+        status='queued', updated_at=excluded.updated_at, retry_after_at=NULL, last_error_code=NULL`
+      ).run(userId, resource, now);
+      return { jobId, status: "queued" };
     })
-    .onConflictDoUpdate({
-      target: [syncState.userId, syncState.resource],
-      set: {
-        status: "queued",
-        retryAfterAt: null,
-        lastErrorCode: null,
-      },
-    });
-
-  return NextResponse.json({ jobId, status: "queued" });
+    .immediate();
+  return NextResponse.json(result);
 }

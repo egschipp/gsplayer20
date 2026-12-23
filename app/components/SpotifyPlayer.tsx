@@ -240,8 +240,12 @@ export default function SpotifyPlayer({
   const customQueuePlayback = useQueuePlayback();
   const [accessToken, setAccessToken] = useState<string | undefined>();
   const [accessTokenExpiresAt, setAccessTokenExpiresAt] = useState<number | undefined>();
+  const [bootstrapTokenFailed, setBootstrapTokenFailed] = useState(false);
+  const [bootstrapTokenRetry, setBootstrapTokenRetry] = useState(0);
   const scope = session?.scope as string | undefined;
   const playbackAllowed = hasPlaybackScopes(scope);
+  const needsSpotifySignIn =
+    sessionStatus === "unauthenticated" || session?.error === "INVALID_GRANT";
   const [deviceId, setDeviceId] = useState<string | null>(null);
   const [playerState, setPlayerState] = useState<{
     name: string;
@@ -5037,19 +5041,27 @@ export default function SpotifyPlayer({
   }, [clampProgressMs, getMonotonicNow, isPlaybackPaused]);
 
   useEffect(() => {
-    if (sessionStatus !== "authenticated" || !shouldOwnPlaybackSync) return;
+    // The tab needs a token before it can become the playback leader.
+    if (
+      sessionStatus !== "authenticated" ||
+      needsSpotifySignIn ||
+      !playbackAllowed ||
+      accessTokenRef.current
+    ) return;
     let cancelled = false;
-    async function bootstrap() {
-      const token = accessTokenRef.current ?? (await refreshClientAccessToken());
-      if (token && !cancelled && document.visibilityState === "visible") {
-        await syncPlaybackStateRef.current("api_bootstrap").catch(() => undefined);
-      }
-    }
-    void bootstrap();
+    void refreshClientAccessToken().then((token) => {
+      if (!cancelled) setBootstrapTokenFailed(!token);
+    });
     return () => {
       cancelled = true;
     };
-  }, [refreshClientAccessToken, sessionStatus, shouldOwnPlaybackSync]);
+  }, [bootstrapTokenRetry, needsSpotifySignIn, playbackAllowed, refreshClientAccessToken, sessionStatus]);
+
+  useEffect(() => {
+    if (playbackSessionReady && shouldOwnPlaybackSync && document.visibilityState === "visible") {
+      void syncPlaybackStateRef.current("api_bootstrap").catch(() => undefined);
+    }
+  }, [playbackSessionReady, shouldOwnPlaybackSync]);
 
   useEffect(() => {
     async function restoreLocalSdkAudioIfNeeded() {
@@ -5926,16 +5938,32 @@ export default function SpotifyPlayer({
         <div className="player-meta">
           <div className="player-title">Spotify Player</div>
           <div className="text-body">Connect Spotify to control playback.</div>
-          {!playbackSessionReady ? (
+          {needsSpotifySignIn ? (
             <div className="text-subtle">Sign in with Spotify to continue.</div>
-          ) : null}
-          {!playbackAllowed && accessToken ? (
+          ) : !playbackAllowed ? (
             <div className="text-subtle">
               You are missing playback permissions. Reconnect to continue.
               {missingPlaybackScopes.length ? (
                 <span> Missing: {missingPlaybackScopes.join(", ")}.</span>
               ) : null}
             </div>
+          ) : !accessToken ? (
+            bootstrapTokenFailed ? (
+              <div className="text-subtle">
+                Could not load the Spotify playback token.{" "}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBootstrapTokenFailed(false);
+                    setBootstrapTokenRetry((attempt) => attempt + 1);
+                  }}
+                >
+                  Try again
+                </button>
+              </div>
+            ) : (
+              <div className="text-subtle" role="status">Connecting Spotify playback...</div>
+            )
           ) : null}
           {premiumRequired ? (
             <div className="text-subtle">

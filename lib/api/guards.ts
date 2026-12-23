@@ -35,12 +35,11 @@ export async function requireAdminUser() {
   const auth = await requireAppUser();
   if (auth.response || !auth.session) return auth;
 
-  const spotifyUserId =
-    typeof auth.session.spotifyUserId === "string"
-      ? auth.session.spotifyUserId.trim()
-      : "";
   const admins = configuredAdminSpotifyIds();
-  if (!spotifyUserId || !admins.has(spotifyUserId)) {
+  const matches = [auth.session.spotifyAccountId, auth.session.spotifyUserId].some(
+    (id) => typeof id === "string" && admins.has(id.trim())
+  );
+  if (!matches) {
     return {
       session: null,
       response: jsonError(admins.size === 0 ? "ADMIN_NOT_CONFIGURED" : "FORBIDDEN", 403),

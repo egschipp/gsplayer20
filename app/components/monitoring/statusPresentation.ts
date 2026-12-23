@@ -154,3 +154,31 @@ export function formatTokenStatus(status: string) {
   if (normalized === "ERROR") return "Error";
   return status;
 }
+
+export function monitoringBadge(
+  hasSummary: boolean,
+  loading: boolean,
+  refreshFailed: boolean,
+  tone: MonitoringTone
+): { tone: MonitoringTone; label: string } {
+  if (!hasSummary) return { tone: "warn", label: loading ? "Checking" : "Unavailable" };
+  if (refreshFailed) return { tone: "warn", label: "Update delayed" };
+  return {
+    tone,
+    label:
+      tone === "ok" ? "Healthy" : tone === "warn" ? "Needs attention" : "Action required",
+  };
+}
+
+export async function monitoringRefreshError(response: Response): Promise<string> {
+  if (response.status === 401) return "Sign in with Spotify to view system status.";
+  if (response.status === 403) {
+    const details = (await response.json().catch(() => null)) as {
+      error?: string;
+    } | null;
+    return details?.error === "ADMIN_NOT_CONFIGURED"
+      ? "System status is unavailable until an administrator is configured."
+      : "This Spotify account does not have permission to view system status.";
+  }
+  return "The status could not be refreshed.";
+}

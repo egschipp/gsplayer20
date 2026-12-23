@@ -24,6 +24,8 @@ import {
   formatImpactLevel,
   formatLatencyHealthLabel,
   formatMonitoringActivityLabel,
+  monitoringBadge,
+  monitoringRefreshError,
   formatRateLimitSource,
   formatTokenStatus,
   tokenStatusTone,
@@ -316,10 +318,10 @@ export default function MonitoringDashboard() {
   const refreshSummary = useCallback(async () => {
     const res = await clientFetch("/api/monitoring/summary");
     if (!res.ok) {
-      throw new Error(`summary_http_${res.status}`);
+      if (res.status === 401 || res.status === 403) setSummary(null);
+      throw new Error(await monitoringRefreshError(res));
     }
-    const data = (await res.json()) as SummaryPayload;
-    setSummary(data);
+    setSummary((await res.json()) as SummaryPayload);
     setSummaryReceivedAtMs(Date.now());
   }, []);
 
@@ -381,8 +383,8 @@ export default function MonitoringDashboard() {
 
   const refreshAll = useCallback(async () => {
     try {
+      await refreshSummary();
       await Promise.all([
-        refreshSummary(),
         refreshUserStatus(),
         refreshDbStatus(),
         refreshWorkerHealth(),
@@ -390,7 +392,9 @@ export default function MonitoringDashboard() {
       ]);
       setRefreshError(null);
     } catch (err) {
-      setRefreshError(String(err));
+      setRefreshError(
+        err instanceof Error ? err.message : "The status could not be refreshed."
+      );
     } finally {
       setLoading(false);
     }
@@ -992,19 +996,15 @@ export default function MonitoringDashboard() {
     appTokenExpirySec == null
       ? appTokenStatusLabel
       : `${appTokenStatusLabel} · ${appTokenExpirySec}s`;
-  const overallTone: Tone =
+  const { tone: overallTone, label: overallStatusLabel } = monitoringBadge(
+    summaryAvailable,
+    loading,
+    Boolean(refreshError),
     primaryInsight?.tone ??
-    (activeIncidentCount > 0
-      ? "error"
-      : apiTone === "error" || authStatusTone === "error"
+      (activeIncidentCount || apiTone === "error" || authStatusTone === "error"
         ? "error"
-        : "ok");
-  const overallStatusLabel =
-    overallTone === "ok"
-      ? "Healthy"
-      : overallTone === "warn"
-        ? "Needs attention"
-        : "Action required";
+        : "ok")
+  );
   const workerTone: Tone =
     workerHealth?.status === "OK"
       ? "ok"
@@ -1147,8 +1147,7 @@ export default function MonitoringDashboard() {
             role="status"
             aria-live="polite"
           >
-            The latest refresh partially failed: {refreshError}. Existing data remains
-            visible.
+            {refreshError} {summaryAvailable ? "Showing the last successful update." : ""}
           </div>
         ) : null}
 

@@ -67,6 +67,7 @@ export async function GET(req: Request) {
   if (session.error === "REFRESH_TEMPORARY_FAILURE") {
     return jsonNoStore({ status: "ERROR_NETWORK", correlationId }, 502, headers);
   }
+  if (new URL(req.url).searchParams.get("local") === "1") return respond(sessionProfile);
   try {
     const spotifyProfile = SpotifyUserProfileSchema.parse(
       await spotifyFetch({

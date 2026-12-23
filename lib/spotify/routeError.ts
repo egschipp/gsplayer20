@@ -34,6 +34,9 @@ export function spotifyLimitResponse(error: SpotifyFetchError, rateCode = "RATE_
   const headers = new Headers({ "Cache-Control": "no-store" });
   if (retryAfter !== undefined) headers.set("Retry-After", String(retryAfter));
   if (quotaExceeded) headers.set("X-Spotify-Error", "QUOTA_EXCEEDED");
+  if (error.code.startsWith("SPOTIFY_") || error.code === "LOCAL_RATE_LIMIT") {
+    headers.set("X-GSPlayer-Limit", error.code);
+  }
 
   return Response.json(
     quotaExceeded

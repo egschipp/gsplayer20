@@ -1,11 +1,12 @@
 import type Database from "better-sqlite3";
 
-type Priority = "foreground" | "default" | "background";
+type Priority = "foreground" | "default" | "background" | "command";
 type Block = { allowed: false; retryAfterMs: number; reason: string };
 type Slot = { allowed: true; release: () => void } | Block;
 export type SpotifyBudgetStatus = {
   block: Block | null;
   foregroundWait: Block | null;
+  readWait: Block | null;
   backgroundWait: Block | null;
   windows: Array<{
     seconds: number;

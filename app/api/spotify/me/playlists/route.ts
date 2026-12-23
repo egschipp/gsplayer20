@@ -11,6 +11,7 @@ import {
 } from "@/lib/api/guards";
 import { spotifyFetch } from "@/lib/spotify/client";
 import { SpotifyFetchError } from "@/lib/spotify/errors";
+import { spotifyLimitResponse } from "@/lib/spotify/routeError";
 import { incCounter } from "@/lib/observability/metrics";
 import {
   buildDataSourceMeta,
@@ -37,12 +38,15 @@ export async function GET(req: Request) {
       ? Math.min(Math.floor(limitValue), 50)
       : 50;
   const cursor = searchParams.get("cursor");
-  const live = searchParams.get("live") === "1";
+  const liveCursor = cursor?.startsWith("spotify:")
+    ? cursor.slice("spotify:".length)
+    : null;
+  const live = searchParams.get("live") === "1" || liveCursor !== null;
   const policy = getSpotifyResourcePolicy("playlists");
   let liveFallbackReason: string | null = null;
 
   if (live) {
-    const parsedOffset = Number(cursor ?? "0");
+    const parsedOffset = Number(liveCursor ?? cursor ?? "0");
     const offset =
       Number.isFinite(parsedOffset) && parsedOffset >= 0 ? Math.floor(parsedOffset) : 0;
     try {
@@ -117,7 +121,10 @@ export async function GET(req: Request) {
 
       return jsonNoStore({
         items: liveItems,
-        nextCursor: liveData?.next ? String(offset + liveItems.length) : null,
+        nextCursor:
+          liveData?.next && liveItems.length
+            ? `spotify:${offset + liveItems.length}`
+            : null,
         asOf: now,
         sync: {
           status: "live",
@@ -138,8 +145,10 @@ export async function GET(req: Request) {
         if (error.status === 401) return jsonNoStore({ error: "UNAUTHENTICATED" }, 401);
         if (error.status === 403) return jsonNoStore({ error: "FORBIDDEN" }, 403);
         if (error.status === 429) {
+          if (cursor && offset > 0) return spotifyLimitResponse(error);
           liveFallbackReason = "live_rate_limited";
         } else {
+          if (cursor && offset > 0) return jsonError("SPOTIFY_UPSTREAM", 502);
           liveFallbackReason = "live_spotify_upstream";
         }
       } else if (String(error).includes("UserNotAuthenticated")) {
@@ -194,9 +203,10 @@ export async function GET(req: Request) {
     .orderBy(desc(userPlaylists.lastSeenAt), desc(userPlaylists.playlistId))
     .limit(limit);
 
-  if (!rows.length && !dbCursor) {
+  if (!rows.length && !dbCursor && !live) {
     try {
       const liveBootstrap = await spotifyFetch<{
+        next?: string | null;
         items?: Array<{
           id?: string;
           name?: string;
@@ -265,7 +275,8 @@ export async function GET(req: Request) {
 
       return jsonNoStore({
         items: liveItems,
-        nextCursor: null,
+        nextCursor:
+          liveBootstrap?.next && liveItems.length ? `spotify:${liveItems.length}` : null,
         asOf: now,
         sync: {
           status: "live",
@@ -298,7 +309,8 @@ export async function GET(req: Request) {
   }
 
   const last = rows[rows.length - 1];
-  const nextCursor = last ? encodeCursor(last.lastSeenAt, last.playlistId) : null;
+  const nextCursor =
+    last && rows.length === limit ? encodeCursor(last.lastSeenAt, last.playlistId) : null;
 
   const sync = await db
     .select()

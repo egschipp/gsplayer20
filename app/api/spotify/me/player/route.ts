@@ -65,8 +65,8 @@ export async function GET(req: NextRequest) {
       activity: raw ? "me_player_get_raw_state" : "me_player_get_state",
       correlationId,
       priority: "foreground",
-      cacheTtlMs: 0,
-      dedupeWindowMs: 1_000,
+      cacheTtlMs: 2_500,
+      dedupeWindowMs: 3_000,
     });
     const data = rawData ? SpotifyPlaybackStateSchema.parse(rawData) : undefined;
 
@@ -257,6 +257,7 @@ export async function PUT(req: NextRequest) {
         url: "https://api.spotify.com/v1/me/player",
         userLevel: true,
         activity: "me_player_transfer_conflict_check",
+        useCommandBudget: true,
         correlationId,
         priority: "foreground",
         cacheTtlMs: 0,

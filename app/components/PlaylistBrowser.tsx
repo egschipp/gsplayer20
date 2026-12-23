@@ -214,6 +214,7 @@ type TrackPageLoadResult = {
 export default function PlaylistBrowser() {
   const [mode, setMode] = useState<Mode>("playlists");
   const [playlistOptions, setPlaylistOptions] = useState<PlaylistOption[]>([]);
+  const playlistPageBackoffRef = useRef(0);
   const [artistOptions, setArtistOptions] = useState<ArtistOption[]>([]);
   const [trackOptions, setTrackOptions] = useState<TrackOption[]>([]);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string>("");
@@ -800,7 +801,7 @@ export default function PlaylistBrowser() {
       setAuthRequired(false);
       try {
         const res = await fetch(
-          buildApiUrl("/api/spotify/me/playlists", { limit: "100", live: "1" }),
+          buildApiUrl("/api/spotify/me/playlists", { limit: "50" }),
           { cache: "no-store" }
         );
         if (!res.ok) {
@@ -1680,18 +1681,26 @@ export default function PlaylistBrowser() {
   );
 
   const loadMorePlaylists = useCallback(async () => {
-    if (!playlistCursor || loadingMorePlaylists) return;
+    if (
+      !playlistCursor ||
+      loadingMorePlaylists ||
+      Date.now() < playlistPageBackoffRef.current
+    )
+      return;
     setLoadingMorePlaylists(true);
     try {
       const res = await fetch(
         buildApiUrl("/api/spotify/me/playlists", {
-          limit: "100",
+          limit: "50",
           cursor: playlistCursor,
-          live: "1",
         }),
         { cache: "no-store" }
       );
-      if (!res.ok) return;
+      if (!res.ok) {
+        playlistPageBackoffRef.current =
+          Date.now() + (parseRetryAfterMs(res.headers) ?? 30_000);
+        return;
+      }
       const data = (await res.json()) as CursorResponse<PlaylistApiItem>;
       const items = Array.isArray(data.items) ? data.items : [];
       const mappedItems = items.map((p): PlaylistOption => ({
@@ -1707,14 +1716,18 @@ export default function PlaylistBrowser() {
       setPlaylistOptions((prev) => {
         return normalizePlaylistOptions(prev.concat(mappedItems));
       });
-      setPlaylistCursor(data.nextCursor ?? null);
+      setPlaylistCursor(
+        data.nextCursor === playlistCursor ? null : (data.nextCursor ?? null)
+      );
+    } catch {
+      playlistPageBackoffRef.current = Date.now() + 30_000;
     } finally {
       setLoadingMorePlaylists(false);
     }
   }, [playlistCursor, loadingMorePlaylists]);
 
   const ensureAllPlaylistOptionsLoaded = useCallback(async () => {
-    if (!playlistCursor) return;
+    if (!playlistCursor || Date.now() < playlistPageBackoffRef.current) return;
     if (hydratingPlaylistTargetsRef.current) return;
     hydratingPlaylistTargetsRef.current = true;
     let cursor: string | null = playlistCursor;
@@ -1722,13 +1735,16 @@ export default function PlaylistBrowser() {
       while (cursor) {
         const res = await fetch(
           buildApiUrl("/api/spotify/me/playlists", {
-            limit: "100",
+            limit: "50",
             cursor,
-            live: "1",
           }),
           { cache: "no-store" }
         );
-        if (!res.ok) break;
+        if (!res.ok) {
+          playlistPageBackoffRef.current =
+            Date.now() + (parseRetryAfterMs(res.headers) ?? 30_000);
+          break;
+        }
         const data = (await res.json()) as CursorResponse<PlaylistApiItem>;
         const items = Array.isArray(data.items) ? data.items : [];
         const mappedItems = items.map((p): PlaylistOption => ({
@@ -1742,7 +1758,7 @@ export default function PlaylistBrowser() {
           imageUrl: p.imageUrl ?? null,
         }));
         setPlaylistOptions((prev) => normalizePlaylistOptions(prev.concat(mappedItems)));
-        cursor = data.nextCursor ?? null;
+        cursor = data.nextCursor === cursor ? null : (data.nextCursor ?? null);
         setPlaylistCursor(cursor);
       }
     } finally {

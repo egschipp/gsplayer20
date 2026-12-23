@@ -217,6 +217,7 @@ export async function POST(req: NextRequest) {
         url: "https://api.spotify.com/v1/me/player",
         userLevel: true,
         activity: "me_player_command_device_conflict_check",
+        useCommandBudget: true,
         correlationId,
         priority: "foreground",
         cacheTtlMs: 0,

@@ -359,11 +359,11 @@ export default function SpotifyPlayer({
   const activeDeviceRestrictedRef = useRef(activeDeviceRestricted);
   const readyRef = useRef(false);
   const rateLimitRef = useRef({ until: 0, backoffMs: 5000 });
+  const readBackoffUntilRef = useRef(0);
   const lastRequestAtRef = useRef(0);
   const lastSyncStartedAtRef = useRef(0);
   const syncInFlightRef = useRef(false);
   const lastDevicesRefreshRef = useRef(0);
-  const lastDevicesPlaybackFetchRef = useRef(0);
   const playbackRestrictionUntilRef = useRef(0);
   const lastSdkEventAtRef = useRef(0);
   const sdkReadyRef = useRef(false);
@@ -1709,6 +1709,7 @@ export default function SpotifyPlayer({
     async (url: string, options?: RequestInit) => {
       if (Date.now() < rateLimitRef.current.until) return null;
       const method = String(options?.method ?? "GET").toUpperCase();
+      if (method === "GET" && Date.now() < readBackoffUntilRef.current) return null;
       const playerApiUrl = parseSpotifyPlayerApiUrl(url);
       const isPlayerStateGet = method === "GET" && playerApiUrl?.endpoint === "";
       const isPlayerDevicesGet =
@@ -1871,10 +1872,15 @@ export default function SpotifyPlayer({
               });
 
           if (res.status === 429) {
-            applySpotifyBackoff(
-              Number(res.headers.get("Retry-After")) * 1000,
-              res.headers.get("X-Spotify-Error") === "QUOTA_EXCEEDED"
-            );
+            const retryMs = Number(res.headers.get("Retry-After")) * 1000;
+            if (method === "GET" && res.headers.has("X-GSPlayer-Limit")) {
+              readBackoffUntilRef.current = Date.now() + (retryMs || 5_000);
+            } else {
+              applySpotifyBackoff(
+                retryMs,
+                res.headers.get("X-Spotify-Error") === "QUOTA_EXCEEDED"
+              );
+            }
             return null;
           }
 
@@ -1984,48 +1990,13 @@ export default function SpotifyPlayer({
   );
 
   const readActiveDeviceSnapshot = useCallback(async () => {
-    try {
-      const currentRes = await spotifyApiFetch("https://api.spotify.com/v1/me/player");
-      if (currentRes?.ok) {
-        const current = await readJsonSafely<any>(currentRes);
-        const currentDeviceId =
-          typeof current?.device?.id === "string" ? current.device.id : null;
-        if (currentDeviceId) {
-          return {
-            id: currentDeviceId,
-            name: typeof current?.device?.name === "string" ? current.device.name : null,
-            source: "player" as const,
-          };
-        }
-      }
-    } catch {
-      // ignore and fall through to devices endpoint
-    }
-
-    try {
-      const devicesRes = await spotifyApiFetch(
-        "https://api.spotify.com/v1/me/player/devices"
-      );
-      if (devicesRes?.ok) {
-        const payload = await readJsonSafely<{ devices?: Array<any> }>(devicesRes);
-        const activeDevice = Array.isArray(payload?.devices)
-          ? payload.devices.find((device) => Boolean(device?.is_active))
-          : null;
-        const activeDeviceId =
-          typeof activeDevice?.id === "string" ? activeDevice.id : null;
-        if (activeDeviceId) {
-          return {
-            id: activeDeviceId,
-            name: typeof activeDevice?.name === "string" ? activeDevice.name : null,
-            source: "devices" as const,
-          };
-        }
-      }
-    } catch {
-      // ignore device snapshot failures
-    }
-
-    return null;
+    const response = await spotifyApiFetch("https://api.spotify.com/v1/me/player");
+    if (!response?.ok) return null;
+    const current = await readJsonSafely(response);
+    const device = current?.device;
+    return typeof device?.id === "string" && device.id
+      ? { id: device.id, name: typeof device.name === "string" ? device.name : null }
+      : null;
   }, [spotifyApiFetch]);
 
   async function ensureActiveDevice(
@@ -2065,18 +2036,20 @@ export default function SpotifyPlayer({
       setDeviceReady(false);
       return false;
     }
-    const delays = [250, 500, 900, 1400, 2000];
-    for (let attempt = 0; attempt < delays.length; attempt += 1) {
+    for (const delay of [350, 1_000]) {
+      if (Date.now() < readBackoffUntilRef.current) {
+        // Spotify accepted the transfer. Further commands still target this device explicitly.
+        setDeviceReady(true);
+        return true;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
       const currentSnapshot = await readActiveDeviceSnapshot();
       if (currentSnapshot?.id === targetId) {
         lastConfirmedActiveDeviceRef.current = { id: targetId, at: Date.now() };
         setDeviceReady(true);
-        if (currentSnapshot.name) {
-          setActiveDevice(targetId, currentSnapshot.name);
-        }
+        if (currentSnapshot.name) setActiveDevice(targetId, currentSnapshot.name);
         return true;
       }
-      await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
     }
     if (pendingDeviceIdRef.current === targetId) {
       clearPendingDevice("ensure_active_device_verify_failed", targetId);
@@ -2088,9 +2061,6 @@ export default function SpotifyPlayer({
     setDeviceReady(false);
     return false;
   }
-
-  const ensureActiveDeviceRef = useRef(ensureActiveDevice);
-  ensureActiveDeviceRef.current = ensureActiveDevice;
 
   async function waitForKnownDeviceId(timeoutMs = 1200) {
     const start = Date.now();
@@ -3359,7 +3329,12 @@ export default function SpotifyPlayer({
         }
         const code = typeof payload?.code === "string" ? payload.code : "";
         if (payload?.status === 429) {
-          applySpotifyBackoff(Number(payload.retryAfterMs), code === "QUOTA_EXCEEDED");
+          const waitMs = Number(payload.retryAfterMs) || 5_000;
+          if (code.startsWith("SPOTIFY_") || code === "LOCAL_RATE_LIMIT") {
+            readBackoffUntilRef.current = Date.now() + waitMs;
+          } else {
+            applySpotifyBackoff(waitMs, code === "QUOTA_EXCEEDED");
+          }
         }
         if (
           payload?.status === 429 ||
@@ -4040,52 +4015,19 @@ export default function SpotifyPlayer({
 
   const refreshDevices = useCallback(
     async (force = false) => {
-      if (force || !accessTokenRef.current) {
-        await refreshClientAccessToken(force);
-      }
       const now = Date.now();
-      const hidden =
-        typeof document !== "undefined" && document.visibilityState === "hidden";
-      const minRefreshGapMs = force ? 2000 : hidden ? 6000 : 3500;
-      if (now - lastDevicesRefreshRef.current < minRefreshGapMs) return;
+      if (now < Math.max(rateLimitRef.current.until, readBackoffUntilRef.current)) return;
+      if (now - lastDevicesRefreshRef.current < (force ? 2_000 : 15_000)) return;
       lastDevicesRefreshRef.current = now;
-      if (!force && now < rateLimitRef.current.until) return;
+      if (!accessTokenRef.current && !(await refreshClientAccessToken())) return;
 
-      let data: any = null;
-      let playbackState: any = null;
-      const direct = await spotifyApiFetch(
+      const response = await spotifyApiFetch(
         "https://api.spotify.com/v1/me/player/devices"
       );
-      if (direct?.ok) {
-        data = await readJsonSafely(direct);
-      }
-      const shouldFetchPlaybackForDeviceMerge =
-        force &&
-        now - lastDevicesPlaybackFetchRef.current >= 20_000 &&
-        !Array.isArray(data?.devices);
-      if (shouldFetchPlaybackForDeviceMerge) {
-        try {
-          const playbackRes = await spotifyApiFetch(
-            "https://api.spotify.com/v1/me/player"
-          );
-          if (playbackRes?.ok) {
-            playbackState = await playbackRes.json().catch(() => null);
-            lastDevicesPlaybackFetchRef.current = Date.now();
-          }
-        } catch {
-          // ignore playback-state merge errors
-        }
-      }
-
+      if (!response?.ok) return;
+      const data = await readJsonSafely(response);
       setDevicesLoaded(true);
-      const list = Array.isArray(data?.devices) ? data.devices : [];
-      const mergedList = [...list];
-      if (playbackState?.device) {
-        mergedList.push({
-          ...playbackState.device,
-          is_active: true,
-        });
-      }
+      const mergedList = Array.isArray(data?.devices) ? data.devices : [];
       const deduped = new Map<string, any>();
       let unavailableCounter = 0;
       for (const d of mergedList) {
@@ -4210,12 +4152,6 @@ export default function SpotifyPlayer({
     ]
   );
 
-  useEffect(() => {
-    if (!accessToken) return;
-    if (!shouldOwnPlaybackSync) return;
-    void refreshDevices(true);
-  }, [accessToken, refreshDevices, shouldOwnPlaybackSync]);
-
   const startLocalWebPlayerFromConnect = useCallback(() => {
     preferSdkDeviceRef.current = true;
     setSdkLifecycle("connecting");
@@ -4291,14 +4227,11 @@ export default function SpotifyPlayer({
   }, [connectDockOpen, refreshDevices]);
 
   useEffect(() => {
-    if (sessionStatus !== "authenticated") return;
-    if (!shouldOwnPlaybackSync) return;
-    const hidden =
-      typeof document !== "undefined" && document.visibilityState === "hidden";
-    const intervalMs = hidden ? 20_000 : connectDockOpen ? 10_000 : 16_000;
+    if (sessionStatus !== "authenticated" || !shouldOwnPlaybackSync || !connectDockOpen)
+      return;
     const interval = window.setInterval(() => {
-      void refreshDevices(false);
-    }, intervalMs);
+      if (document.visibilityState === "visible") void refreshDevices(false);
+    }, 30_000);
     return () => clearInterval(interval);
   }, [connectDockOpen, refreshDevices, sessionStatus, shouldOwnPlaybackSync]);
 
@@ -4362,7 +4295,6 @@ export default function SpotifyPlayer({
           if (connected) {
             reconnectAttemptsRef.current = 0;
             setSdkLastError(null);
-            refreshDevices(true);
           } else {
             reconnectAttemptsRef.current += 1;
           }
@@ -4391,7 +4323,7 @@ export default function SpotifyPlayer({
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canUseSdk, refreshDevices, shouldOwnPlaybackSync]);
+  }, [canUseSdk, shouldOwnPlaybackSync]);
 
   useEffect(() => {
     if (!canUseSdk) return;
@@ -4672,101 +4604,6 @@ export default function SpotifyPlayer({
       } else {
         setDeviceReady(false);
       }
-      refreshDevices(true);
-      const token = accessTokenRef.current;
-      if (token) {
-        try {
-          const res = await spotifyApiFetch("https://api.spotify.com/v1/me/player");
-          if (res?.ok) {
-            const data = await readJsonSafely(res);
-            const disallowsRaw = data?.actions?.disallows;
-            setPlaybackDisallows(
-              disallowsRaw && typeof disallowsRaw === "object"
-                ? Object.fromEntries(
-                    Object.entries(disallowsRaw).map(([key, value]) => [
-                      key,
-                      Boolean(value),
-                    ])
-                  )
-                : {}
-            );
-            const device = data?.device;
-            if (device?.id) {
-              const shouldAdoptRemote =
-                !preferSdkDeviceRef.current ||
-                !sdkDeviceIdRef.current ||
-                device.id === sdkDeviceIdRef.current;
-              if (shouldAdoptRemote) {
-                setActiveDevice(device.id, device.name ?? null);
-                setActiveDeviceRestricted(Boolean(device.is_restricted));
-                setActiveDevicePrivateSession(Boolean(device.is_private_session));
-                setActiveDeviceSupportsVolume(device.supports_volume !== false);
-                lastConfirmedActiveDeviceRef.current = { id: device.id, at: Date.now() };
-              }
-            }
-            const item = data?.item;
-            if (item) {
-              const bootstrapPosition = projectRemoteProgressMs(
-                data.progress_ms ?? 0,
-                Boolean(data?.is_playing),
-                typeof data?.timestamp === "number" ? data.timestamp : null
-              );
-              const guarded = applyPendingSeekGuard(bootstrapPosition, getMonotonicNow());
-              const reconciledBootstrapPosition = reconcileProgressPosition(
-                lastKnownPositionRef.current,
-                guarded.positionMs,
-                guarded.hardSync
-              );
-              setPlayerState({
-                name: item.name ?? "Unknown track",
-                artists: (item.artists ?? []).map((a: any) => a.name).join(", "),
-                album: item.album?.name ?? "",
-                coverUrl: item.album?.images?.[0]?.url ?? null,
-                paused: Boolean(!data.is_playing),
-                positionMs: reconciledBootstrapPosition,
-                durationMs: item.duration_ms ?? 0,
-              });
-              if (!isScrubbingRef.current) {
-                applyProgressPosition(reconciledBootstrapPosition);
-              }
-              setDurationMs(item.duration_ms ?? 0);
-              const bootstrapTrackId = resolvePlaybackTrackId(item);
-              const bootstrapMatchTrackIds = resolvePlaybackTrackIds(item);
-              setPlaybackTrackState(bootstrapTrackId, {
-                matchTrackIds: bootstrapMatchTrackIds,
-                isPlaying: Boolean(data?.is_playing),
-                status: data?.is_playing ? "playing" : "paused",
-                stale: false,
-                source: "api_bootstrap",
-                confidence: 0.9,
-                positionMs: reconciledBootstrapPosition,
-                durationMs: item.duration_ms ?? 0,
-                errorMessage: null,
-                updatedAt: Date.now(),
-              });
-            }
-            if (typeof data?.shuffle_state === "boolean") {
-              if (!(queueModeRef.current === "queue" && queueUrisRef.current?.length)) {
-                setShuffleOn(data.shuffle_state);
-                shuffleOnRef.current = data.shuffle_state;
-                lastShuffleSyncRef.current = Date.now();
-                rebuildQueueOrder(data.shuffle_state, false);
-              }
-            }
-            if (typeof data?.repeat_state === "string") {
-              const mode =
-                data.repeat_state === "track"
-                  ? "track"
-                  : data.repeat_state === "context"
-                    ? "context"
-                    : "off";
-              setRepeatMode(mode);
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
       if (!playbackRecoveryRef.current) {
         playbackRecoveryRef.current = true;
       }
@@ -4800,7 +4637,6 @@ export default function SpotifyPlayer({
       refreshAuthorityMode("sdk_not_ready", knownSdkId ?? null);
       lastConfirmedActiveDeviceRef.current = null;
       setDeviceReady(false);
-      refreshDevices(true);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       reconnectAttemptsRef.current = 0;
       reconnectTimerRef.current = setTimeout(() => {
@@ -5201,49 +5037,19 @@ export default function SpotifyPlayer({
   }, [clampProgressMs, getMonotonicNow, isPlaybackPaused]);
 
   useEffect(() => {
-    if (sessionStatus !== "authenticated") return;
-    if (!shouldOwnPlaybackSync) return;
-    refreshDevices();
-  }, [refreshDevices, sessionStatus, shouldOwnPlaybackSync]);
-
-  useEffect(() => {
-    if (sessionStatus !== "authenticated") return;
+    if (sessionStatus !== "authenticated" || !shouldOwnPlaybackSync) return;
     let cancelled = false;
-    const bootstrap = async () => {
-      await refreshClientAccessToken(shouldOwnPlaybackSync);
-      if (cancelled) return;
-
-      if (shouldOwnPlaybackSync) {
-        await refreshDevices(true);
-        if (cancelled) return;
-        await syncPlaybackState("api_bootstrap").catch(() => undefined);
-        return;
+    async function bootstrap() {
+      const token = accessTokenRef.current ?? (await refreshClientAccessToken());
+      if (token && !cancelled && document.visibilityState === "visible") {
+        await syncPlaybackStateRef.current("api_bootstrap").catch(() => undefined);
       }
-
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        return;
-      }
-
-      await new Promise((resolve) => window.setTimeout(resolve, 1400));
-      if (cancelled) return;
-      if (Date.now() - lastRemoteSyncAtRef.current < 2500) return;
-
-      await refreshDevices(false);
-      if (cancelled) return;
-      if (Date.now() - lastRemoteSyncAtRef.current < 2500) return;
-      await syncPlaybackState("api_bootstrap").catch(() => undefined);
-    };
+    }
     void bootstrap();
     return () => {
       cancelled = true;
     };
-  }, [
-    refreshClientAccessToken,
-    refreshDevices,
-    sessionStatus,
-    shouldOwnPlaybackSync,
-    syncPlaybackState,
-  ]);
+  }, [refreshClientAccessToken, sessionStatus, shouldOwnPlaybackSync]);
 
   useEffect(() => {
     async function restoreLocalSdkAudioIfNeeded() {
@@ -5273,11 +5079,12 @@ export default function SpotifyPlayer({
       }
     }
 
+    let lastResumeAt = Date.now();
     async function handleFocusOrResume() {
-      if (!ownPlaybackSyncRef.current) return;
-      await refreshClientAccessToken();
-      refreshDevices(true);
-      await syncPlaybackState("api_sync").catch(() => undefined);
+      if (!ownPlaybackSyncRef.current || Date.now() - lastResumeAt < 15_000) return;
+      lastResumeAt = Date.now();
+      if (!accessTokenRef.current && !(await refreshClientAccessToken())) return;
+      await syncPlaybackStateRef.current("api_sync").catch(() => undefined);
       await restoreLocalSdkAudioIfNeeded();
     }
 
@@ -5300,134 +5107,7 @@ export default function SpotifyPlayer({
       window.removeEventListener("online", handleWindowResume);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [
-    refreshClientAccessToken,
-    refreshDevices,
-    shouldPlaybackBeActive,
-    syncPlaybackState,
-  ]);
-
-  useEffect(() => {
-    if (sessionStatus !== "authenticated") return;
-    if (!accessToken) return;
-    if (!shouldOwnPlaybackSync) return;
-
-    let cancelled = false;
-
-    async function restoreSelectedPlaybackDeviceIfNeeded() {
-      if (cancelled) return;
-      const token = accessTokenRef.current;
-      if (!token) return;
-
-      const now = Date.now();
-      const hidden =
-        typeof document !== "undefined" && document.visibilityState === "hidden";
-      const sdkDeviceId = sdkDeviceIdRef.current;
-      const selectedDeviceId = activeDeviceIdRef.current || deviceIdRef.current || null;
-      const shouldBePlaying = shouldPlaybackBeActive();
-      const hasPendingPlaybackIntent = Boolean(
-        pendingPlayIntentRef.current || pendingPlayIntentProcessingRef.current
-      );
-      const selectedSdkDevice =
-        Boolean(sdkDeviceId) &&
-        Boolean(selectedDeviceId) &&
-        selectedDeviceId === sdkDeviceId;
-      const keepaliveRelevant =
-        shouldBePlaying ||
-        hasPendingPlaybackIntent ||
-        selectedSdkDevice ||
-        (preferSdkDeviceRef.current && Boolean(sdkDeviceId));
-
-      if (!keepaliveRelevant || commandBusy) return;
-
-      if (sdkDeviceId && (preferSdkDeviceRef.current || selectedSdkDevice)) {
-        setActiveDevice(sdkDeviceId, localWebplayerName);
-        if (!sdkReadyRef.current || !playerRef.current) {
-          void kickstartLocalPlayer();
-        } else {
-          try {
-            await playerRef.current?.activateElement?.();
-          } catch {
-            // keepalive continues with device verification
-          }
-          try {
-            await playerRef.current?.connect?.();
-          } catch {
-            // ignore; ensureActiveDevice path below will verify actual state
-          }
-        }
-      }
-
-      const targetDeviceId =
-        selectedDeviceId || (preferSdkDeviceRef.current ? (sdkDeviceId ?? null) : null);
-      if (!targetDeviceId) return;
-
-      const lastConfirmedAt = lastConfirmedActiveDeviceRef.current?.at ?? 0;
-      const needsDeviceVerification =
-        !deviceReady ||
-        now - lastConfirmedAt > (hidden ? 10_000 : 7_000) ||
-        hasPendingPlaybackIntent;
-      if (needsDeviceVerification) {
-        const ready = await ensureActiveDeviceRef.current(
-          targetDeviceId,
-          token,
-          shouldBePlaying || hasPendingPlaybackIntent
-        );
-        if (cancelled) return;
-        setDeviceReady(ready);
-        if (!ready) {
-          void refreshDevices(true);
-          return;
-        }
-        setActiveDevice(
-          targetDeviceId,
-          targetDeviceId === sdkDeviceId
-            ? localWebplayerName
-            : activeDeviceNameRef.current
-        );
-      }
-
-      if (shouldBePlaying || hasPendingPlaybackIntent) {
-        try {
-          await ensurePlaybackStartedRef.current(
-            targetDeviceId,
-            currentTrackIdRef.current ?? lastTrackIdRef.current ?? null
-          );
-        } catch {
-          void syncPlaybackStateRef.current("api_verify").catch(() => undefined);
-        }
-      } else if (!hidden) {
-        void syncPlaybackStateRef.current("api_sync").catch(() => undefined);
-      }
-    }
-
-    const runKeepalive = () => {
-      void restoreSelectedPlaybackDeviceIfNeeded();
-    };
-
-    const intervalMs =
-      typeof document !== "undefined" && document.visibilityState === "hidden"
-        ? 9_000
-        : 6_000;
-    const interval = window.setInterval(runKeepalive, intervalMs);
-    runKeepalive();
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [
-    accessToken,
-    commandBusy,
-    deviceReady,
-    kickstartLocalPlayer,
-    localWebplayerName,
-    refreshDevices,
-    sessionStatus,
-    setActiveDevice,
-    shouldPlaybackBeActive,
-    shouldOwnPlaybackSync,
-  ]);
+  }, [refreshClientAccessToken, shouldPlaybackBeActive]);
 
   useEffect(() => {
     if (queueOpen) {
@@ -5532,13 +5212,13 @@ export default function SpotifyPlayer({
           scheduleNext(undefined, 900);
           return;
         }
-        if (now < rateLimitRef.current.until) {
+        if (now < Math.max(rateLimitRef.current.until, readBackoffUntilRef.current)) {
           scheduleNext();
           return;
         }
         lastRequestAtRef.current = now;
         const requestEpoch = operationEpochRef.current;
-        await syncPlaybackState("api_poll", requestEpoch);
+        await syncPlaybackStateRef.current("api_poll", requestEpoch);
         if (requestEpoch < operationEpochRef.current) {
           scheduleNext();
           return;
@@ -5603,13 +5283,17 @@ export default function SpotifyPlayer({
         baseDelay = Math.max(baseDelay, isPlaying ? 5500 : 12500);
       }
       const base = overrideDelay ?? baseDelay;
-      const waitExtra = Math.max(rateLimitRef.current.until - Date.now(), 0);
+      const waitExtra = Math.max(
+        rateLimitRef.current.until - Date.now(),
+        readBackoffUntilRef.current - Date.now(),
+        0
+      );
       const delay = Math.min(Math.max(base, waitExtra), 2_147_483_647);
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
       pollTimerRef.current = setTimeout(poll, delay);
     }
 
-    poll();
+    scheduleNext();
     return () => {
       cancelled = true;
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
@@ -5620,7 +5304,6 @@ export default function SpotifyPlayer({
     enablePlaybackStream,
     postCrossTabEvent,
     shouldOwnPlaybackSync,
-    syncPlaybackState,
   ]);
 
   async function handleDeviceChange(targetId: string) {
@@ -6195,69 +5878,35 @@ export default function SpotifyPlayer({
     play = false,
     expectedCurrentDeviceId?: string | null
   ) {
-    const token = accessTokenRef.current;
-    if (!token) return false;
-    if (Date.now() < rateLimitRef.current.until) return false;
-    const waits = [0, 250, 600];
-
-    const attemptTransfer = async (playFlag: boolean) => {
-      for (let i = 0; i < waits.length; i += 1) {
-        if (waits[i] > 0) {
-          await new Promise((resolve) => setTimeout(resolve, waits[i]));
-        }
-
-        try {
-          const expectedActiveDeviceId =
-            expectedCurrentDeviceId && expectedCurrentDeviceId !== id
-              ? expectedCurrentDeviceId
-              : null;
-          const proxyRes = await fetch("/api/spotify/me/player", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({
-              device_ids: [id],
-              play: playFlag,
-              ...(expectedActiveDeviceId ? { expectedActiveDeviceId } : {}),
-            }),
-          });
-          if (proxyRes.ok) return true;
-          if (proxyRes.status === 409) {
-            setConnectConflict(
-              "Spotify Connect is active on another device. Choose again."
-            );
-            return false;
-          }
-          if (proxyRes.status === 401 || proxyRes.status === 403) return false;
-        } catch {
-          // fall back to direct call
-        }
-
-        const directRes = await spotifyApiFetch("https://api.spotify.com/v1/me/player", {
-          method: "PUT",
-          body: JSON.stringify({ device_ids: [id], play: playFlag }),
-        });
-        if (directRes?.ok) return true;
-        if (directRes && directRes.status === 409) {
-          setConnectConflict(
-            "Spotify Connect is active on another device. Choose again."
-          );
-          return false;
-        }
-        if (directRes && (directRes.status === 401 || directRes.status === 403))
-          return false;
+    if (!accessTokenRef.current || Date.now() < rateLimitRef.current.until) return false;
+    try {
+      const expectedActiveDeviceId =
+        expectedCurrentDeviceId && expectedCurrentDeviceId !== id
+          ? expectedCurrentDeviceId
+          : null;
+      const response = await fetch("/api/spotify/me/player", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          device_ids: [id],
+          play,
+          ...(expectedActiveDeviceId ? { expectedActiveDeviceId } : {}),
+        }),
+      });
+      if (response.status === 409) {
+        setConnectConflict("Spotify Connect is active on another device. Choose again.");
       }
+      if (response.status === 429) {
+        applySpotifyBackoff(
+          Number(response.headers.get("Retry-After")) * 1_000,
+          response.headers.get("X-Spotify-Error") === "QUOTA_EXCEEDED"
+        );
+      }
+      return response.ok;
+    } catch {
       return false;
-    };
-
-    const primary = await attemptTransfer(play);
-    if (primary) return true;
-
-    // iOS/Web autoplay can block transfer-with-play; retry transfer only.
-    if (play) {
-      return await attemptTransfer(false);
     }
-    return primary;
   }
 
   if (sessionStatus === "loading") {

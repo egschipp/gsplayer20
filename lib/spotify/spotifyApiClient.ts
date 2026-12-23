@@ -424,6 +424,7 @@ export async function spotifyApiRequest<T>(params: {
   staleTtlMs?: number;
   dedupeWindowMs?: number;
   bypassCache?: boolean;
+  useCommandBudget?: boolean;
 }): Promise<T | undefined> {
   const upstreamUrl = new URL(params.url);
   if (
@@ -494,7 +495,7 @@ export async function spotifyApiRequest<T>(params: {
 
   if (!params.bypassCache && cacheTtlMs > 0) {
     const cached = getCachedValue<T>(cacheKey);
-    if (cached != null) {
+    if (cached !== null) {
       incCounter("spotify_cache_hits_total", {
         endpoint: group,
         endpoint_path: path,
@@ -534,7 +535,9 @@ export async function spotifyApiRequest<T>(params: {
           }
 
           try {
-            const minIntervalMs = getReadMinIntervalMs({ group, method });
+            const minIntervalMs = params.useCommandBudget
+              ? 0
+              : getReadMinIntervalMs({ group, method });
             if (minIntervalMs > 0) {
               const pacingKey = `${userKey}:${group}:${method}`;
               const delayMs = reservePacingDelayMs(pacingKey, minIntervalMs, Date.now());
@@ -554,7 +557,10 @@ export async function spotifyApiRequest<T>(params: {
               priority,
               run: async () => {
                 const budget = getSpotifyRequestBudget();
-                const slot = await budget.waitForSlot(priority, requestCost);
+                const slot = await budget.waitForSlot(
+                  method === "GET" && !params.useCommandBudget ? priority : "command",
+                  requestCost
+                );
                 if (!slot.allowed) {
                   throw new SpotifyApiError({
                     status: slot.reason === "SPOTIFY_REQUEST_TOO_LARGE" ? 400 : 429,
@@ -623,6 +629,11 @@ export async function spotifyApiRequest<T>(params: {
               registerUpstreamCircuitSuccess(upstreamCircuitKey);
 
               if (result.status === 204 || result.status === 205) {
+                if (!params.bypassCache && cacheTtlMs > 0 && method === "GET") {
+                  setCachedValue(cacheKey, undefined, cacheTtlMs, Date.now(), {
+                    staleTtlMs,
+                  });
+                }
                 return undefined as T;
               }
               const text = await result.text();

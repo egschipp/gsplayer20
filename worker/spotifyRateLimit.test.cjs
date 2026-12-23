@@ -130,3 +130,18 @@ test("retains hourly and daily usage across two processes and counts catalog IDs
   assert.equal(web.reserve("foreground", now).reason, "SPOTIFY_SHARED_BUDGET");
   assert.equal(web.reserve("foreground", now).retryAfterMs, 82_400_000);
 });
+
+test("keeps four short-window requests available for commands after polling is paused", (t) => {
+  const [web] = openBudgets(t);
+  for (let second = 1; second <= 8; second += 1) {
+    reserveAndRelease(web, "foreground", second * 1000);
+  }
+  assert.equal(web.reserve("default", 9000).reason, "SPOTIFY_READ_BUDGET");
+  const status = web.getStatus(9000);
+  assert.equal(status.readWait.reason, "SPOTIFY_READ_BUDGET");
+  assert.equal(status.foregroundWait, null);
+  for (let second = 9; second <= 12; second += 1) {
+    reserveAndRelease(web, "command", second * 1000);
+  }
+  assert.equal(web.reserve("command", 13_000).reason, "SPOTIFY_SHARED_BUDGET");
+});

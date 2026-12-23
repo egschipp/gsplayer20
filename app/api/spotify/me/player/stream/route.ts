@@ -142,8 +142,8 @@ export async function GET(req: Request) {
             userLevel: true,
             correlationId,
             priority: "foreground",
-            cacheTtlMs: 1_500,
-            dedupeWindowMs: 1_000,
+            cacheTtlMs: 2_500,
+            dedupeWindowMs: 3_000,
           });
           lastIsPlaying = Boolean(data?.is_playing);
           writeEvent("snapshot", normalizeSnapshot(data ?? null, userId));
@@ -157,9 +157,7 @@ export async function GET(req: Request) {
                   : error.status === 403
                     ? "FORBIDDEN"
                     : error.status === 429
-                      ? error.code === "QUOTA_EXCEEDED"
-                        ? error.code
-                        : "RATE_LIMIT"
+                      ? error.code
                       : error.status === 404
                         ? "NO_ACTIVE_PLAYER"
                         : "SPOTIFY_UPSTREAM",

@@ -5461,6 +5461,9 @@ details[open] > .details-summary::after {
 .nav-spotify-limits summary {
   display: grid;
   gap: 2px;
+  min-height: 28px;
+  height: auto;
+  padding: 4px 12px;
   line-height: 1.2;
   cursor: pointer;
   list-style: none;

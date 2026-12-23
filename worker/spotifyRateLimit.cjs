@@ -6,9 +6,9 @@ const DAY = 24 * HOUR;
 const DISPATCH_LEASE_MS = 60 * SECOND;
 const QUOTA_EXCEEDED = "QUOTA_EXCEEDED";
 const WINDOWS = [
-  { seconds: 30, total: 12, background: 2 },
-  { seconds: 3600, total: 240, background: 20 },
-  { seconds: 86400, total: 1200, background: 80 },
+  { seconds: 30, total: 12, reads: 8, background: 2 },
+  { seconds: 3600, total: 240, reads: 200, background: 20 },
+  { seconds: 86400, total: 1200, reads: 1000, background: 80 },
 ];
 const CATALOG_COLLECTIONS = new Set([
   "albums",
@@ -73,7 +73,8 @@ function createSpotifyRequestBudget(db) {
       index === 0 && Number.isFinite(localShortLimit)
         ? Math.max(1, Math.min(window.total, Math.floor(localShortLimit)))
         : window.total;
-    return { ...window, total, background: Math.min(total, window.background) };
+    const reads = Math.min(window.reads, Math.max(1, total - 1));
+    return { ...window, total, reads, background: Math.min(reads, window.background) };
   });
   const readState = db.prepare(
     "SELECT blocked_until, reason FROM spotify_rate_state WHERE id=1"
@@ -127,6 +128,7 @@ function createSpotifyRequestBudget(db) {
     const block = getBlock(now);
     if (block) return block;
     let retryAfterMs = 0;
+    let readRetryAfterMs = 0;
     for (const window of windows) {
       const windowMs = window.seconds * SECOND;
       const start = now - windowMs;
@@ -139,9 +141,25 @@ function createSpotifyRequestBudget(db) {
         if (releaseAt !== undefined)
           retryAfterMs = Math.max(retryAfterMs, releaseAt + windowMs - now);
       }
+      if (source !== "command") {
+        if (cost > window.reads)
+          return { allowed: false, reason: "SPOTIFY_REQUEST_TOO_LARGE", retryAfterMs: 0 };
+        const releaseAt = readEvents[0].newest.get(
+          start,
+          window.reads - cost
+        )?.requested_at;
+        if (releaseAt !== undefined)
+          readRetryAfterMs = Math.max(readRetryAfterMs, releaseAt + windowMs - now);
+      }
     }
-    if (retryAfterMs > 0)
+    if (retryAfterMs >= readRetryAfterMs && retryAfterMs > 0)
       return { allowed: false, reason: "SPOTIFY_SHARED_BUDGET", retryAfterMs };
+    if (readRetryAfterMs > 0)
+      return {
+        allowed: false,
+        reason: "SPOTIFY_READ_BUDGET",
+        retryAfterMs: readRetryAfterMs,
+      };
     return null;
   }
 
@@ -197,7 +215,8 @@ function createSpotifyRequestBudget(db) {
     getStatus: db.transaction((now = Date.now()) => {
       return {
         block: getBlock(now),
-        foregroundWait: unavailable("foreground", now, 1),
+        foregroundWait: unavailable("command", now, 1),
+        readWait: unavailable("foreground", now, 1),
         backgroundWait: unavailable("background", now, 1),
         windows: windows.map(({ seconds, total, background }) => {
           const start = now - seconds * SECOND;

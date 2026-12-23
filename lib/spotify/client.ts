@@ -41,6 +41,7 @@ export async function spotifyFetch<T>(args: {
   cacheTtlMs?: number;
   dedupeWindowMs?: number;
   bypassCache?: boolean;
+  useCommandBudget?: boolean;
 }) {
   const {
     url,
@@ -53,6 +54,7 @@ export async function spotifyFetch<T>(args: {
     cacheTtlMs,
     dedupeWindowMs,
     bypassCache = false,
+    useCommandBudget,
   } = args;
 
   const normalizedMethod = method.toUpperCase();
@@ -75,6 +77,7 @@ export async function spotifyFetch<T>(args: {
         cacheTtlMs,
         dedupeWindowMs,
         bypassCache,
+        useCommandBudget,
       });
     }
 
@@ -125,6 +128,7 @@ export async function spotifyFetch<T>(args: {
         cacheTtlMs,
         dedupeWindowMs,
         bypassCache,
+        useCommandBudget,
       });
       if (normalizedMethod !== "GET") {
         await bumpUserCacheVersion(appUserId);
@@ -156,6 +160,7 @@ export async function spotifyFetch<T>(args: {
           cacheTtlMs,
           dedupeWindowMs,
           bypassCache,
+          useCommandBudget,
         });
         if (normalizedMethod !== "GET") {
           await bumpUserCacheVersion(appUserId);

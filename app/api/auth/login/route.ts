@@ -38,8 +38,8 @@ export function GET(req: Request) {
       },
     });
   }
-  const signinUrl = new URL("/api/auth/signin/spotify", baseUrl);
-  signinUrl.searchParams.set("callbackUrl", callbackUrl);
+  const signinUrl = new URL("/login/spotify", baseUrl);
+  signinUrl.searchParams.set("start", "1");
   if (isAuthLogEnabled()) {
     logAuthEvent({
       level: "info",

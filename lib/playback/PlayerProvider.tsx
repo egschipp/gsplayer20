@@ -167,7 +167,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const viewport = useViewport();
   const pathname = usePathname();
   const path = pathname ?? "/";
-  const showPlayer = path !== "/login" && path !== "/privacy";
+  const showPlayer =
+    path !== "/login" && path !== "/login/spotify" && path !== "/privacy";
   const hidePlayerControls = path.startsWith("/status") || path.startsWith("/about");
   const showBrandShell = showPlayer;
   const showPlayerShell = showPlayer && !hidePlayerControls;

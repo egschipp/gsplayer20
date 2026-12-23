@@ -21,6 +21,7 @@ export function getAuthOptions(): NextAuthOptions {
   return {
     secret: process.env.AUTH_SECRET || process.env.NEXTAUTH_SECRET,
     session: { strategy: "jwt" },
+    pages: { signIn: "/login/spotify", error: "/login/spotify" },
     useSecureCookies: secureCookies,
     cookies: {
       sessionToken: {
@@ -89,6 +90,7 @@ export function getAuthOptions(): NextAuthOptions {
               accessToken: tokens.access_token,
               userKey: `spotify-oauth:${randomUUID()}`,
               priority: "foreground",
+              useCommandBudget: true,
               bypassCache: true,
               dedupeWindowMs: 1,
               maxAttempts: 1,

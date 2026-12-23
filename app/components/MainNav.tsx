@@ -7,7 +7,8 @@ import SpotifyRateLimitStatus from "./SpotifyRateLimitStatus";
 
 export default function MainNav() {
   const pathname = usePathname();
-  const isPublicPage = pathname === "/login" || pathname === "/privacy";
+  const isPublicPage =
+    pathname === "/login" || pathname === "/login/spotify" || pathname === "/privacy";
   const isHome = pathname === "/";
   const isStatus = pathname === "/status";
   const isAbout = pathname === "/about";

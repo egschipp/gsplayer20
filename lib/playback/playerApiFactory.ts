@@ -23,7 +23,6 @@ type PlayerInstanceLike = {
   connect?: () => Promise<unknown>;
 };
 
-type PlaybackMetricTags = Record<string, string | number | boolean | null | undefined>;
 
 type CommandIngestEvent = {
   source: "command";
@@ -38,12 +37,6 @@ type CommandIngestEvent = {
 type CommandIngestMeta = {
   receivedMonoMs: number;
   snapshotDeviceId: string | null;
-};
-
-type PlaybackStartRetryOptions = {
-  deviceId: string;
-  expectedTrackId: string | null;
-  replay: () => Promise<Response | null>;
 };
 
 export type PlayerApiFactoryDeps = {
@@ -66,7 +59,6 @@ export type PlayerApiFactoryDeps = {
   shouldOwnPlaybackSync: boolean;
   playbackAllowed: boolean;
   localWebplayerName: string;
-  retryAfterMaxMs: number;
   playbackRestrictionCooldownMs: number;
   setError: (message: string | null) => void;
   setPlaybackTouched: (value: boolean) => void;
@@ -80,17 +72,6 @@ export type PlayerApiFactoryDeps = {
   queueDeferredPlayIntent: (intent: PlayerDeferredPlayIntent) => void;
   getIndexFromTrackId: (uris: string[], trackId: string | null | undefined) => number;
   applyProgressPosition: (positionMs: number) => void;
-  ensureActiveDevice: (
-    deviceId: string,
-    token: string,
-    allowTransfer: boolean
-  ) => Promise<boolean>;
-  setRemoteShuffleState: (
-    enabled: boolean,
-    deviceId: string,
-    token: string,
-    verify: boolean
-  ) => Promise<boolean>;
   spotifyApiFetch: (input: string, init?: RequestInit) => Promise<Response | null>;
   withDeviceId: (input: string, deviceId: string) => string;
   refreshDevices: (force?: boolean) => Promise<void>;
@@ -100,10 +81,6 @@ export type PlayerApiFactoryDeps = {
   readSyncServerSeq: (payload: unknown) => number;
   readSyncServerTime: (payload: unknown) => number;
   getMonotonicNow: () => number;
-  ensurePlaybackStartedWithRetry: (
-    options: PlaybackStartRetryOptions
-  ) => Promise<boolean>;
-  emitPlaybackMetric: (name: string, value: number, tags?: PlaybackMetricTags) => void;
   buildShuffleOrder: (length: number, startIndex: number) => number[];
   schedulePlaybackVerify: (
     delayMs: number,
@@ -139,7 +116,6 @@ export function createPlayerApiHandlers({
   shouldOwnPlaybackSync,
   playbackAllowed,
   localWebplayerName,
-  retryAfterMaxMs,
   playbackRestrictionCooldownMs,
   setError,
   setPlaybackTouched,
@@ -153,8 +129,6 @@ export function createPlayerApiHandlers({
   queueDeferredPlayIntent,
   getIndexFromTrackId,
   applyProgressPosition,
-  ensureActiveDevice,
-  setRemoteShuffleState,
   spotifyApiFetch,
   withDeviceId,
   refreshDevices,
@@ -164,8 +138,6 @@ export function createPlayerApiHandlers({
   readSyncServerSeq,
   readSyncServerTime,
   getMonotonicNow,
-  ensurePlaybackStartedWithRetry,
-  emitPlaybackMetric,
   buildShuffleOrder,
   schedulePlaybackVerify,
   handleTogglePlay,
@@ -258,6 +230,38 @@ export function createPlayerApiHandlers({
     raisePlaybackCommandError(404, "NO_ACTIVE_DEVICE", "No active Spotify player found.");
   };
 
+  async function checkPlayResponse(response: Response | null, intent: PlayerDeferredPlayIntent) {
+    if (!response) {
+      return raisePlaybackCommandError(undefined, "PLAY_REQUEST_FAILED",
+        "Spotify heeft de afspeelactie niet bevestigd. Controleer wat er nu afspeelt.");
+    }
+    if (response.ok) return response;
+    const { status, headers } = response;
+    if (status === 401) {
+      return raisePlaybackCommandError(status, "UNAUTHORIZED", "Spotify-sessie verlopen. Log opnieuw in.");
+    }
+    if (status === 403 || status === 404) {
+      if (await recoverDeferredPlaybackStart(response, intent)) return null;
+      return raisePlaybackCommandError(status, "FORBIDDEN", "Spotify staat afspelen op dit apparaat niet toe.");
+    }
+    if (status === 429) {
+      const retryAfter = Number(headers.get("Retry-After")) || 0;
+      const code = headers.get("X-Spotify-Error") ?? headers.get("X-GSPlayer-Limit");
+      const message = code === "QUOTA_EXCEEDED" || code === "SPOTIFY_UNKNOWN_429" || retryAfter <= 0
+        ? "Afspeelbediening is tijdelijk gepauzeerd. Bekijk de Spotify-limiet."
+        : `Afspeelbediening is tijdelijk gepauzeerd. Probeer over ${Math.ceil(retryAfter)} seconden opnieuw.`;
+      return raisePlaybackCommandError(status, "RATE_LIMITED", message, retryAfter > 0 ? retryAfter : undefined);
+    }
+    if (status === 409) {
+      const details = await readJsonSafely<{ error?: string }>(response.clone());
+      if (details?.error === "SPOTIFY_MUTATION_UNCONFIRMED") {
+        return raisePlaybackCommandError(status, details.error,
+          "Spotify heeft de vorige afspeelactie niet bevestigd. Controleer die in Instellingen.");
+      }
+    }
+    return raisePlaybackCommandError(status, "PLAY_FAILED", "Spotify kon dit nummer niet starten.");
+  }
+
   return {
     primePlaybackGesture: () => {
       setPlaybackTouched(true);
@@ -269,7 +273,6 @@ export function createPlayerApiHandlers({
         const operationEpoch = beginOperationEpoch();
         setPlaybackTouched(true);
         playerRef.current?.activateElement?.().catch?.(() => undefined);
-        playerRef.current?.connect?.().catch?.(() => undefined);
         const tokenValue = accessTokenRef.current;
         if (!tokenValue) {
           raisePlaybackCommandError(
@@ -278,7 +281,6 @@ export function createPlayerApiHandlers({
             "Spotify-sessie verlopen. Log opnieuw in."
           );
         }
-        const token = tokenValue as string;
         let currentDevice = activeDeviceIdRef.current || deviceIdRef.current;
         if (!playbackAllowed) {
           raisePlaybackCommandError(
@@ -358,52 +360,7 @@ export function createPlayerApiHandlers({
         };
         const startIndex = Math.max(0, Math.min(resolvedIndex, uris.length - 1));
 
-        const initialQueueDevice = currentDevice;
-        if (!initialQueueDevice) {
-          raisePlaybackCommandError(
-            404,
-            "NO_ACTIVE_DEVICE",
-            "No Spotify device selected. Choose a device to start playback."
-          );
-        }
-        const ready = await ensureActiveDevice(
-          initialQueueDevice as string,
-          token,
-          false
-        );
-        if (!ready) {
-          const preparedDevice = await waitForPlayableDevice(5_000);
-          if (preparedDevice) {
-            currentDevice = preparedDevice;
-          } else if (!playIntentReplayRef.current) {
-            queueDeferredPlayIntent({
-              kind: "queue",
-              uris: [...uris],
-              offsetUri,
-              offsetIndex,
-              createdAt: Date.now(),
-            });
-            return;
-          }
-        }
-        if (!currentDevice) {
-          raisePlaybackCommandError(
-            404,
-            "DEVICE_NOT_READY",
-            "Spotify-apparaat is nog niet klaar. Probeer opnieuw."
-          );
-        }
         const selectedQueueDevice = currentDevice as string;
-        const shuffleReady = await setRemoteShuffleState(
-          shuffleOnRef.current,
-          selectedQueueDevice,
-          token,
-          false
-        );
-        if (!shuffleReady) {
-          setError("Shuffle status kon niet worden toegepast op dit apparaat.");
-        }
-
         const attemptPlay = async () =>
           spotifyApiFetch(
             withDeviceId(
@@ -413,96 +370,11 @@ export function createPlayerApiHandlers({
             { method: "PUT", body: JSON.stringify(payload) }
           );
 
-        let res = await attemptPlay();
-        if (res && !res.ok) {
-          if (res.status === 409) {
-            if (shouldOwnPlaybackSync) {
-              void refreshDevices(true);
-            }
-            const preparedDevice = await waitForPlayableDevice(3_500);
-            if (preparedDevice) {
-              currentDevice = preparedDevice;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 450));
-            res = await attemptPlay();
-          } else if (res.status === 404 || res.status >= 500) {
-            if (shouldOwnPlaybackSync) {
-              void refreshDevices(true);
-            }
-            await new Promise((resolve) => setTimeout(resolve, 600));
-            res = await attemptPlay();
-          }
-        }
-        if (!res) {
-          raisePlaybackCommandError(
-            undefined,
-            "PLAY_REQUEST_FAILED",
-            "Spotify-verbinding is instabiel. Probeer opnieuw."
-          );
-        }
-        const playResponse = res as Response;
-        if (!playResponse.ok && playResponse.status !== 204) {
-          if (playResponse.status === 401) {
-            raisePlaybackCommandError(
-              401,
-              "UNAUTHORIZED",
-              "Spotify-sessie verlopen. Log opnieuw in."
-            );
-          }
-          if (playResponse.status === 403) {
-            if (
-              await recoverDeferredPlaybackStart(playResponse, {
-                kind: "queue",
-                uris: [...uris],
-                offsetUri,
-                offsetIndex,
-                createdAt: Date.now(),
-              })
-            ) {
-              return;
-            }
-            raisePlaybackCommandError(
-              403,
-              "FORBIDDEN",
-              "Missing Spotify permissions. Reconnect."
-            );
-          }
-          if (playResponse.status === 404) {
-            if (
-              await recoverDeferredPlaybackStart(playResponse, {
-                kind: "queue",
-                uris: [...uris],
-                offsetUri,
-                offsetIndex,
-                createdAt: Date.now(),
-              })
-            ) {
-              return;
-            }
-            raisePlaybackCommandError(
-              404,
-              "NO_ACTIVE_DEVICE",
-              "No active Spotify player found."
-            );
-          }
-          if (playResponse.status === 429) {
-            const retryAfterRaw = Number(playResponse.headers.get("Retry-After") ?? "1");
-            const retryAfter = Number.isFinite(retryAfterRaw)
-              ? Math.min(retryAfterRaw, retryAfterMaxMs / 1000)
-              : 1;
-            raisePlaybackCommandError(
-              429,
-              "RATE_LIMITED",
-              `Spotify is druk. Probeer opnieuw over ${Math.max(1, Math.round(retryAfter))}s.`,
-              retryAfter
-            );
-          }
-          raisePlaybackCommandError(
-            playResponse.status,
-            "PLAY_FAILED",
-            "Playback is unavailable right now. Try again."
-          );
-        }
+        const res = await attemptPlay();
+        const playResponse = await checkPlayResponse(res, {
+          kind: "queue", uris: [...uris], offsetUri, offsetIndex, createdAt: Date.now(),
+        });
+        if (!playResponse) return;
         if (playResponse.ok) {
           const expectedTrackId = resolveTrackIdFromUri(resolvedUri);
           const playAck = await readJsonSafely(playResponse.clone());
@@ -521,21 +393,7 @@ export function createPlayerApiHandlers({
               snapshotDeviceId: selectedQueueDevice,
             }
           );
-          const started = await ensurePlaybackStartedWithRetry({
-            deviceId: selectedQueueDevice,
-            expectedTrackId,
-            replay: attemptPlay,
-          });
-          if (!started) {
-            setError("Track startte niet direct. Probeer opnieuw.");
-            emitPlaybackMetric("play_start_failed", 1, {
-              mode: "queue",
-              reason: "not_started_after_retry",
-            });
-          } else {
-            setError(null);
-            emitPlaybackMetric("play_start_success", 1, { mode: "queue" });
-          }
+          setError(null);
           queueModeRef.current = "queue";
           queueUrisRef.current = uris;
           queueIndexRef.current = startIndex;
@@ -561,7 +419,6 @@ export function createPlayerApiHandlers({
         const operationEpoch = beginOperationEpoch();
         setPlaybackTouched(true);
         playerRef.current?.activateElement?.().catch?.(() => undefined);
-        playerRef.current?.connect?.().catch?.(() => undefined);
         const tokenValue = accessTokenRef.current;
         if (!tokenValue) {
           raisePlaybackCommandError(
@@ -570,7 +427,6 @@ export function createPlayerApiHandlers({
             "Spotify-sessie verlopen. Log opnieuw in."
           );
         }
-        const token = tokenValue as string;
         let currentDevice = activeDeviceIdRef.current || deviceIdRef.current;
         if (!playbackAllowed) {
           raisePlaybackCommandError(
@@ -628,42 +484,6 @@ export function createPlayerApiHandlers({
           await playerRef.current?.activateElement?.();
         }
 
-        const initialContextDevice = currentDevice;
-        if (!initialContextDevice) {
-          raisePlaybackCommandError(
-            404,
-            "NO_ACTIVE_DEVICE",
-            "No Spotify device selected. Choose a device to start playback."
-          );
-        }
-        const ready = await ensureActiveDevice(
-          initialContextDevice as string,
-          token,
-          false
-        );
-        if (!ready) {
-          const preparedDevice = await waitForPlayableDevice(5_000);
-          if (preparedDevice) {
-            currentDevice = preparedDevice;
-          } else if (!playIntentReplayRef.current) {
-            queueDeferredPlayIntent({
-              kind: "context",
-              contextUri,
-              offsetPosition,
-              offsetUri,
-              createdAt: Date.now(),
-            });
-            return;
-          }
-        }
-
-        if (!currentDevice) {
-          raisePlaybackCommandError(
-            404,
-            "DEVICE_NOT_READY",
-            "Spotify-apparaat is nog niet klaar. Probeer opnieuw."
-          );
-        }
         const selectedContextDevice = currentDevice as string;
 
         const body = {
@@ -685,98 +505,11 @@ export function createPlayerApiHandlers({
             ),
             { method: "PUT", body: JSON.stringify(body) }
           );
-        let res = await attemptContextPlay();
-        if (res && !res.ok) {
-          if (res.status === 409) {
-            if (shouldOwnPlaybackSync) {
-              void refreshDevices(true);
-            }
-            const preparedDevice = await waitForPlayableDevice(3_500);
-            if (preparedDevice) {
-              currentDevice = preparedDevice;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 450));
-            res = await attemptContextPlay();
-          } else if (res.status === 404 || res.status >= 500) {
-            if (shouldOwnPlaybackSync) {
-              void refreshDevices(true);
-            }
-            await new Promise((resolve) => setTimeout(resolve, 600));
-            res = await attemptContextPlay();
-          }
-        }
-        if (!res) {
-          raisePlaybackCommandError(
-            undefined,
-            "PLAY_REQUEST_FAILED",
-            "Spotify-verbinding is instabiel. Probeer opnieuw."
-          );
-        }
-        const contextResponse = res as Response;
-        if (!contextResponse.ok && contextResponse.status !== 204) {
-          if (contextResponse.status === 401) {
-            raisePlaybackCommandError(
-              401,
-              "UNAUTHORIZED",
-              "Spotify-sessie verlopen. Log opnieuw in."
-            );
-          }
-          if (contextResponse.status === 403) {
-            if (
-              await recoverDeferredPlaybackStart(contextResponse, {
-                kind: "context",
-                contextUri,
-                offsetPosition,
-                offsetUri,
-                createdAt: Date.now(),
-              })
-            ) {
-              return;
-            }
-            raisePlaybackCommandError(
-              403,
-              "FORBIDDEN",
-              "Missing Spotify permissions. Reconnect."
-            );
-          }
-          if (contextResponse.status === 404) {
-            if (
-              await recoverDeferredPlaybackStart(contextResponse, {
-                kind: "context",
-                contextUri,
-                offsetPosition,
-                offsetUri,
-                createdAt: Date.now(),
-              })
-            ) {
-              return;
-            }
-            raisePlaybackCommandError(
-              404,
-              "NO_ACTIVE_DEVICE",
-              "No active Spotify player found."
-            );
-          }
-          if (contextResponse.status === 429) {
-            const retryAfterRaw = Number(
-              contextResponse.headers.get("Retry-After") ?? "1"
-            );
-            const retryAfter = Number.isFinite(retryAfterRaw)
-              ? Math.min(retryAfterRaw, retryAfterMaxMs / 1000)
-              : 1;
-            raisePlaybackCommandError(
-              429,
-              "RATE_LIMITED",
-              `Spotify is druk. Probeer opnieuw over ${Math.max(1, Math.round(retryAfter))}s.`,
-              retryAfter
-            );
-          }
-          raisePlaybackCommandError(
-            contextResponse.status,
-            "PLAY_FAILED",
-            "Playback is unavailable right now. Try again."
-          );
-        }
+        const res = await attemptContextPlay();
+        const contextResponse = await checkPlayResponse(res, {
+          kind: "context", contextUri, offsetPosition, offsetUri, createdAt: Date.now(),
+        });
+        if (!contextResponse) return;
         if (contextResponse.ok) {
           const expectedTrackId = resolveTrackIdFromUri(offsetUri ?? null);
           const contextAck = await readJsonSafely(contextResponse.clone());
@@ -795,21 +528,7 @@ export function createPlayerApiHandlers({
               snapshotDeviceId: selectedContextDevice,
             }
           );
-          const started = await ensurePlaybackStartedWithRetry({
-            deviceId: selectedContextDevice,
-            expectedTrackId,
-            replay: attemptContextPlay,
-          });
-          if (!started) {
-            setError("Track startte niet direct. Probeer opnieuw.");
-            emitPlaybackMetric("play_start_failed", 1, {
-              mode: "context",
-              reason: "not_started_after_retry",
-            });
-          } else {
-            setError(null);
-            emitPlaybackMetric("play_start_success", 1, { mode: "context" });
-          }
+          setError(null);
           queueModeRef.current = "context";
           queueUrisRef.current = null;
           queueOrderRef.current = null;
@@ -821,15 +540,6 @@ export function createPlayerApiHandlers({
             trackChangeLockUntilRef.current = Date.now() + 3000;
           }
           schedulePlaybackVerify(280, "api_verify", operationEpoch);
-        }
-        const shuffleReady = await setRemoteShuffleState(
-          shuffleOnRef.current,
-          selectedContextDevice,
-          token,
-          false
-        );
-        if (!shuffleReady) {
-          setError("Shuffle status kon niet worden toegepast op dit apparaat.");
         }
       }),
     togglePlay: async () => handleTogglePlay(),

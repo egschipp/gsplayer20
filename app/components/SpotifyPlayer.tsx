@@ -1711,9 +1711,8 @@ export default function SpotifyPlayer({
 
   const spotifyApiFetch = useCallback(
     async (url: string, options?: RequestInit) => {
-      if (Date.now() < rateLimitRef.current.until) return null;
       const method = String(options?.method ?? "GET").toUpperCase();
-      if (method === "GET" && Date.now() < readBackoffUntilRef.current) return null;
+      if (method === "GET" && Date.now() < Math.max(readBackoffUntilRef.current, rateLimitRef.current.until)) return null;
       const playerApiUrl = parseSpotifyPlayerApiUrl(url);
       const isPlayerStateGet = method === "GET" && playerApiUrl?.endpoint === "";
       const isPlayerDevicesGet =
@@ -1842,7 +1841,7 @@ export default function SpotifyPlayer({
       }
 
       for (let attempt = 1; attempt <= PLAYER_FETCH_MAX_ATTEMPTS; attempt += 1) {
-        if (Date.now() < rateLimitRef.current.until) return null;
+        if (!isPlaybackCommand && Date.now() < rateLimitRef.current.until) return null;
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), PLAYER_FETCH_TIMEOUT_MS);
         try {
@@ -1877,13 +1876,11 @@ export default function SpotifyPlayer({
 
           if (res.status === 429) {
             const retryMs = Number(res.headers.get("Retry-After")) * 1000;
-            if (method === "GET" && res.headers.has("X-GSPlayer-Limit")) {
+            if (isPlaybackCommand) return res;
+            if (res.headers.has("X-GSPlayer-Limit")) {
               readBackoffUntilRef.current = Date.now() + (retryMs || 5_000);
             } else {
-              applySpotifyBackoff(
-                retryMs,
-                res.headers.get("X-Spotify-Error") === "QUOTA_EXCEEDED"
-              );
+              applySpotifyBackoff(retryMs, res.headers.get("X-Spotify-Error") === "QUOTA_EXCEEDED");
             }
             return null;
           }
@@ -1953,7 +1950,7 @@ export default function SpotifyPlayer({
             res.status === 503 ||
             res.status === 504 ||
             (isPlaybackCommand && res.status === 404);
-          const hasMoreAttempts = attempt < PLAYER_FETCH_MAX_ATTEMPTS;
+          const hasMoreAttempts = !isPlaybackCommand && attempt < PLAYER_FETCH_MAX_ATTEMPTS;
           if (retryableStatus && hasMoreAttempts) {
             const retryAfterHeader = res.headers.get("Retry-After");
             const retryAfterMs = retryAfterHeader ? Number(retryAfterHeader) * 1000 : NaN;
@@ -1975,7 +1972,7 @@ export default function SpotifyPlayer({
             .toLowerCase()
             .includes("access control");
           const retryable = isAbort || isFetchError || isAccessControlError;
-          if (!retryable || attempt >= PLAYER_FETCH_MAX_ATTEMPTS) {
+          if (isPlaybackCommand || !retryable || attempt >= PLAYER_FETCH_MAX_ATTEMPTS) {
             if (isPlaybackCommand) {
               setError("Spotify‑verbinding is instabiel. Probeer opnieuw.");
             }
@@ -2214,82 +2211,6 @@ export default function SpotifyPlayer({
     return true;
   }
 
-  function playbackMatchesExpectedTrack(playback: any, expectedTrackId?: string | null) {
-    if (!expectedTrackId) return true;
-    const currentTrackId =
-      typeof playback?.item?.id === "string" ? playback.item.id : null;
-    if (!currentTrackId) return true;
-    return currentTrackId === expectedTrackId;
-  }
-
-  async function forceResumePlayback(deviceId: string) {
-    if (deviceId === sdkDeviceIdRef.current) {
-      try {
-        await playerRef.current?.activateElement?.();
-      } catch {
-        // ignore; fallback to Web API play call below
-      }
-      try {
-        await playerRef.current?.resume?.();
-      } catch {
-        // ignore; fallback to Web API play call below
-      }
-    }
-    await spotifyApiFetch(
-      withDeviceId("https://api.spotify.com/v1/me/player/play", deviceId),
-      { method: "PUT" }
-    );
-  }
-
-  async function ensurePlaybackStarted(
-    deviceId: string,
-    expectedTrackId?: string | null
-  ) {
-    const wait = async (ms: number) => {
-      if (ms <= 0) return;
-      await new Promise((resolve) => setTimeout(resolve, ms));
-    };
-
-    const verifyPlaying = async (delayMs: number) => {
-      await wait(delayMs);
-      const playback = await readCurrentPlayback();
-      const playing = Boolean(playback?.is_playing);
-      if (!playing) return false;
-      return playbackMatchesExpectedTrack(playback, expectedTrackId);
-    };
-
-    if (await verifyPlaying(180)) {
-      return true;
-    }
-
-    await forceResumePlayback(deviceId);
-    if (await verifyPlaying(240)) {
-      return true;
-    }
-
-    await wait(420);
-    await forceResumePlayback(deviceId);
-    return await verifyPlaying(260);
-  }
-
-  async function ensurePlaybackStartedWithRetry(args: {
-    deviceId: string;
-    expectedTrackId?: string | null;
-    replay?: () => Promise<Response | null>;
-  }) {
-    const started = await ensurePlaybackStarted(args.deviceId, args.expectedTrackId);
-    if (started) return true;
-    if (!args.replay) return false;
-
-    await new Promise((resolve) => setTimeout(resolve, 180));
-    const retryRes = await args.replay();
-    if (!retryRes?.ok) return false;
-    return await ensurePlaybackStarted(args.deviceId, args.expectedTrackId);
-  }
-
-  const ensurePlaybackStartedRef = useRef(ensurePlaybackStarted);
-  ensurePlaybackStartedRef.current = ensurePlaybackStarted;
-
   const syncQueuePositionFromTrack = useCallback((trackId?: string | null) => {
     if (!trackId || queueModeRef.current !== "queue" || !queueUrisRef.current?.length)
       return;
@@ -2416,16 +2337,7 @@ export default function SpotifyPlayer({
       );
     const res = await attemptPlay();
     if (res && res.ok) {
-      const started = await ensurePlaybackStartedWithRetry({
-        deviceId,
-        expectedTrackId: id,
-        replay: attemptPlay,
-      });
-      if (!started) {
-        setError("Track startte niet direct. Probeer opnieuw.");
-      } else {
-        setError(null);
-      }
+      setError(null);
       applyProgressPosition(0);
       schedulePlaybackVerify(280, "api_verify", operationEpoch);
     }
@@ -4933,7 +4845,6 @@ export default function SpotifyPlayer({
           shouldOwnPlaybackSync,
           playbackAllowed,
           localWebplayerName,
-          retryAfterMaxMs: PLAYER_RETRY_AFTER_MAX_MS,
           playbackRestrictionCooldownMs: PLAYBACK_RESTRICTION_COOLDOWN_MS,
           setError,
           setPlaybackTouched,
@@ -4947,8 +4858,6 @@ export default function SpotifyPlayer({
           queueDeferredPlayIntent,
           getIndexFromTrackId,
           applyProgressPosition,
-          ensureActiveDevice,
-          setRemoteShuffleState,
           spotifyApiFetch,
           withDeviceId,
           refreshDevices,
@@ -4958,8 +4867,6 @@ export default function SpotifyPlayer({
           readSyncServerSeq,
           readSyncServerTime,
           getMonotonicNow,
-          ensurePlaybackStartedWithRetry,
-          emitPlaybackMetric,
           buildShuffleOrder,
           schedulePlaybackVerify,
           handleTogglePlay,
@@ -5089,14 +4996,7 @@ export default function SpotifyPlayer({
       } catch {
         // continue with verify fallback
       }
-      try {
-        await ensurePlaybackStartedRef.current(
-          sdkDeviceId,
-          currentTrackIdRef.current ?? null
-        );
-      } catch {
-        // ignore here; normal sync path will surface actionable errors
-      }
+
     }
 
     let lastResumeAt = Date.now();

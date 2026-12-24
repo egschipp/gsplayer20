@@ -84,7 +84,7 @@ test("starts authenticated playback while Spotify background requests are paused
   await page.goto("/login");
   await page.getByLabel("Pincode").fill("123456");
   await page.getByRole("button", { name: "Ontgrendelen" }).click();
-  await expect(page.getByText("Achtergrond tijdelijk gepauzeerd")).toBeVisible();
+  await expect(page.getByRole("status")).toContainText("Achtergrond tijdelijk gepauzeerd");
   await expect(page.getByText("Could not load the Spotify playback token.")).toBeVisible();
   await expect(page.getByText("Sign in with Spotify to continue.")).toHaveCount(0);
   await page.getByRole("button", { name: "Try again", exact: true }).click();

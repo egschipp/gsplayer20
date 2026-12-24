@@ -72,8 +72,27 @@ export default function SpotifyRateLimitStatus() {
       >
         <span>Spotify-limiet</span>
         <span role="status">{summary}</span>
+        <span className="rate-limit-help-label">Uitleg</span>
       </summary>
       <div className="spotify-limits-panel panel">
+        <div className="rate-limit-help">
+          <strong>Wat betekent dit?</strong>
+          <p>
+            <b>Binnen lokaal budget</b> betekent dat afspelen, zoeken en synchroniseren normaal werken.
+          </p>
+          <p>
+            <b>Achtergrond tijdelijk gepauzeerd</b> stopt automatische aanvullingen, zoals het ophalen van extra artiest- en trackinformatie. Afspelen en handmatige acties blijven beschikbaar zolang de totale aanvraaglimiet niet is bereikt.
+          </p>
+          <p>
+            <b>Uitlezen tijdelijk gepauzeerd</b> stelt Spotify leesverzoeken uit. Afspelen blijft beschikbaar zolang de afspeelstatus geen pauze aangeeft.
+          </p>
+          <p>
+            <b>Lokaal budget bereikt</b> pauzeert ook handmatige Spotify-aanvragen. Wacht tot het tijdstip hieronder.
+          </p>
+          <p>
+            <b>Spotify heeft aanvragen gepauzeerd</b> of <b>quotum bereikt</b> betekent dat Spotify zelf tijdelijk geen aanvragen accepteert.
+          </p>
+        </div>
         {pause && status ? (
           <p>
             {blocking ? "Gepauzeerd tot" : "Achtergrond of uitlezen hervat om"}{" "}

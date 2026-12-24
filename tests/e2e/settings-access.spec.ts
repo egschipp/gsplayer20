@@ -50,10 +50,10 @@ test("shows the library and background pause and queues a library update", async
   await page.getByRole("button", { name: "Ontgrendelen" }).click();
   await expect(page.getByRole("heading", { name: "Instellingen" })).toBeVisible();
   await expect(page.getByText("Testgebruiker")).toBeVisible();
-  await expect(page.getByText("Achtergrondtaken gepauzeerd")).toBeVisible();
-  await page.getByText("Lokaal gebruik per periode").click();
+  await expect(page.getByRole("region", { name: "Spotify-limiet" }).getByText("Achtergrond tijdelijk gepauzeerd")).toBeVisible();
+  await page.getByRole("region", { name: "Spotify-limiet" }).getByText("Lokaal gebruik per periode").click();
   await expect(page.getByRole("region", { name: "Spotify-limiet" }).getByText("321/1200 totaal · 80/80 achtergrond")).toBeVisible();
   await page.getByRole("button", { name: "Bibliotheek bijwerken" }).click();
   await expect(page.getByText("De bibliotheekupdate staat in de wachtrij.")).toBeVisible();
-  expect(jobs).toEqual(["tracks_initial", "playlists", "artists", "track_metadata", "covers"]);
+  expect(jobs).toEqual(["library"]);
 });

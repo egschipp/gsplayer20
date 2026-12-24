@@ -1896,6 +1896,14 @@ export default function SpotifyPlayer({
             return res;
           }
 
+          if (res.status === 409 && isPlaybackCommand) {
+            const details = await readJsonSafely<{ error?: string }>(res.clone());
+            if (details?.error === "SPOTIFY_MUTATION_UNCONFIRMED") {
+              setError("Spotify heeft het resultaat van de vorige afspeelactie niet bevestigd. Controleer de wijziging in Instellingen.");
+              return res;
+            }
+          }
+
           if (res.status === 401) {
             setError(getPlayerErrorMessage("UNAUTHENTICATED"));
             return res;

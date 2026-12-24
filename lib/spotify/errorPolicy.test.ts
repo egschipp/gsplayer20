@@ -12,13 +12,13 @@ test("distinguishes Personal quota exhaustion from a short-term rate limit", () 
     ),
     "QUOTA_EXCEEDED"
   );
-  assert.equal(classifySpotifyErrorCode(429, "", "me_player", "GET"), "RATE_LIMIT");
+  assert.equal(classifySpotifyErrorCode(429, "", "me_player", "GET"), "SPOTIFY_UNKNOWN_429");
 });
 
 test("does not automatically repeat non-idempotent Spotify commands", () => {
   assert.equal(shouldRetrySpotifyRequest(503, "POST", "SPOTIFY_UPSTREAM"), false);
   assert.equal(shouldRetrySpotifyRequest(429, "POST", "RATE_LIMIT"), false);
   assert.equal(shouldRetrySpotifyRequest(503, "GET", "SPOTIFY_UPSTREAM"), true);
-  assert.equal(shouldRetrySpotifyRequest(429, "PUT", "RATE_LIMIT"), true);
+  assert.equal(shouldRetrySpotifyRequest(429, "PUT", "RATE_LIMIT"), false);
   assert.equal(shouldRetrySpotifyRequest(429, "GET", "QUOTA_EXCEEDED"), false);
 });

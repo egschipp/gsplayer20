@@ -74,6 +74,9 @@ function hasExplicitCommandDeviceTarget(
 
 function mapSpotifyError(error: unknown) {
   if (error instanceof SpotifyFetchError) {
+    if (error.code === "SPOTIFY_MUTATION_UNCONFIRMED" || error.code === "SPOTIFY_MUTATION_ALREADY_RECORDED") {
+      return jsonNoStore({ error: error.code }, 409);
+    }
     if (error.status === 401) return jsonNoStore({ error: "UNAUTHENTICATED" }, 401);
     if (error.status === 403) {
       if (error.code === "RESTRICTION_VIOLATED") {
@@ -259,6 +262,7 @@ export async function POST(req: NextRequest) {
       body: method === "GET" ? undefined : payload,
       userLevel: true,
       activity: commandActivity,
+      mutationKey: commandId ?? undefined,
       correlationId,
       priority: method === "GET" ? "foreground" : "foreground",
       cacheTtlMs: method === "GET" ? 0 : 0,

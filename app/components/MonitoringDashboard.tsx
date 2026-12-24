@@ -2,22 +2,27 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { clientFetch } from "@/lib/http/clientFetch";
-import type { SpotifyBudgetStatus } from "../../worker/spotifyRateLimit.cjs";
+import SpotifyMutationReview from "./SpotifyMutationReview";
+import SpotifyLimitDetails, { spotifyLimitLabel, type SpotifyLimitSnapshot } from "./SpotifyLimitDetails";
 
 type LibraryStatus = {
   counts: { user_playlists: number; user_saved_tracks: number };
-  sync: { running: boolean; staleRunning: number; lastSuccessfulAt: number | null };
+  sync: {
+    running: boolean;
+    staleRunning: number;
+    lastSuccessfulAt: number | null;
+    resources?: Array<{ status: string; lastErrorCode?: string | null }>;
+  };
 };
 type AccountStatus = {
   status: string;
   capabilities?: { playback: boolean };
   profile?: { display_name?: string };
 };
-type BudgetStatus = SpotifyBudgetStatus & { now: number };
 type Snapshot = {
   library: LibraryStatus;
   account: AccountStatus | null;
-  budget: BudgetStatus | null;
+  budget: SpotifyLimitSnapshot | null;
   worker: { status: string } | null;
 };
 
@@ -26,7 +31,6 @@ const dateTime = new Intl.DateTimeFormat("nl-NL", {
   timeStyle: "short",
 });
 const number = new Intl.NumberFormat("nl-NL");
-const periods: Record<number, string> = { 30: "30 seconden", 3600: "1 uur", 86400: "24 uur" };
 
 async function readStatus<T>(path: string): Promise<T | null> {
   try {
@@ -73,7 +77,7 @@ export default function MonitoringDashboard() {
       const library = await libraryResponse.json() as LibraryStatus;
       const [account, budget, worker] = await Promise.all([
         readStatus<AccountStatus>("/api/spotify/user-status?local=1"),
-        readStatus<BudgetStatus>("/api/spotify/rate-limit"),
+        readStatus<SpotifyLimitSnapshot>("/api/spotify/rate-limit"),
         readStatus<Snapshot["worker"]>("/api/spotify/worker-health"),
       ]);
       setSnapshot({ library, account, budget, worker });
@@ -94,25 +98,38 @@ export default function MonitoringDashboard() {
     return () => window.clearInterval(timer);
   }, [refresh]);
 
+  async function reviewPause(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    const message = form.querySelector("output");
+    if (message) message.textContent = "Beoordeling opslaan…";
+    try {
+      const response = await clientFetch("/api/spotify/rate-limit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: values.get("reason"), note: values.get("note") }),
+      });
+      if (!response.ok) throw new Error("Review failed");
+      await refresh();
+    } catch {
+      if (message) message.textContent = "De pauze kon nog niet worden vrijgegeven.";
+    }
+  }
+
   async function syncLibrary() {
     setSyncing(true);
     setSyncMessage("");
-    let queued = 0;
     try {
-      for (const type of ["tracks_initial", "playlists", "artists", "track_metadata", "covers"]) {
-        const response = await clientFetch("/api/spotify/sync", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ type, ...(type === "tracks_initial" && { payload: { maxPagesPerRun: 50 } }) }),
-        });
-        if (!response.ok) throw new Error("Sync request failed");
-        queued += 1;
-      }
+      const response = await clientFetch("/api/spotify/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "library" }),
+      });
+      if (!response.ok) throw new Error("Sync request failed");
       setSyncMessage("De bibliotheekupdate staat in de wachtrij.");
     } catch {
-      setSyncMessage(queued
-        ? "Een deel van de update staat in de wachtrij. Probeer het later opnieuw."
-        : "De update kon niet worden ingepland. Probeer het opnieuw.");
+      setSyncMessage("De update kon niet worden ingepland. Probeer het opnieuw.");
     } finally {
       await refresh();
       setSyncing(false);
@@ -122,14 +139,12 @@ export default function MonitoringDashboard() {
   const account = snapshot?.account;
   const connected = account?.status === "OK" || account?.status === "OK_LIMITED" || account?.status === "OK_REAUTH_SOON";
   const budget = snapshot?.budget;
-  const wait = budget?.block ?? budget?.foregroundWait ?? budget?.readWait ?? budget?.backgroundWait;
-  const budgetLabel = budget?.block?.reason === "QUOTA_EXCEEDED"
-    ? "Spotify heeft het quotum gepauzeerd"
-    : budget?.block ? "Spotify heeft aanvragen gepauzeerd"
-    : budget?.foregroundWait ? "Lokaal aanvraagbudget bereikt"
-    : budget?.readWait ? "Leesverzoeken gepauzeerd"
-    : budget?.backgroundWait ? "Achtergrondtaken gepauzeerd"
-    : budget ? "Binnen het lokale budget" : "Status niet beschikbaar";
+  const syncStopped = snapshot?.library.sync.resources?.some((resource) =>
+    resource.status === "error" &&
+    ["QUOTA_EXCEEDED", "SPOTIFY_UNKNOWN_429"].includes(resource.lastErrorCode ?? "")
+  );
+  const syncBlocked = Boolean(budget?.block);
+
 
   return (
     <main id="main-content" tabIndex={-1} className="page settings-page ops-page">
@@ -166,12 +181,13 @@ export default function MonitoringDashboard() {
                 <div><dt>Afspeellijsten</dt><dd>{number.format(snapshot.library.counts.user_playlists)}</dd></div>
                 <div><dt>Opgeslagen nummers</dt><dd>{number.format(snapshot.library.counts.user_saved_tracks)}</dd></div>
               </dl>
-              {snapshot.library.sync.running ? <p>Synchronisatie bezig.</p>
+              {syncStopped ? <p>Een bibliotheekupdate is gestopt door een afwijzing van Spotify.</p>
+                : snapshot.library.sync.running ? <p>Synchronisatie bezig.</p>
                 : snapshot.library.sync.staleRunning > 0 ? <p>De vorige synchronisatie vraagt aandacht.</p>
                 : snapshot.library.sync.lastSuccessfulAt && <p>Laatst bijgewerkt op {dateTime.format(snapshot.library.sync.lastSuccessfulAt)}.</p>}
               {snapshot.worker?.status !== "OK" && <p>De synchronisatieservice is momenteel niet beschikbaar.</p>}
               <button type="button" className="btn btn-secondary"
-                disabled={syncing || !connected || snapshot.library.sync.running || snapshot.worker?.status !== "OK"}
+                disabled={syncing || syncBlocked || !connected || snapshot.library.sync.running || snapshot.worker?.status !== "OK"}
                 onClick={() => void syncLibrary()}>
                 {syncing ? "Update inplannen…" : "Bibliotheek bijwerken"}
               </button>
@@ -180,21 +196,25 @@ export default function MonitoringDashboard() {
 
             <section className="panel settings-card settings-budget" aria-labelledby="settings-budget">
               <h2 id="settings-budget">Spotify-limiet</h2>
-              <p><strong>{budgetLabel}</strong></p>
-              {budget && wait && <p>Verwachte hervatting op {dateTime.format(budget.now + wait.retryAfterMs)}.</p>}
-              {budget && (
-                <details>
-                  <summary>Lokaal gebruik per periode</summary>
-                  <dl className="settings-status-list">
-                    {budget.windows.map((window) => (
-                      <div key={window.seconds}>
-                        <dt>{periods[window.seconds] ?? `${window.seconds} seconden`}</dt>
-                        <dd>{window.used}/{window.total} totaal · {window.backgroundUsed}/{window.background} achtergrond</dd>
-                      </div>
-                    ))}
-                  </dl>
+              <p><strong>{statusError || !budget ? "Status niet beschikbaar" : spotifyLimitLabel(budget)}</strong></p>
+              {budget && !statusError && <SpotifyLimitDetails status={budget} />}
+              {budget?.upstreamPauses?.filter((pause) => pause.requiresReview).map((pause) => (
+                <details key={pause.reason}>
+                  <summary>{pause.reason === "QUOTA_EXCEEDED" ? "Quotumpauze beoordelen" : "Onduidelijke afwijzing beoordelen"}</summary>
+                  <form onSubmit={reviewPause}>
+                    <input type="hidden" name="reason" value={pause.reason} />
+                    <label>
+                      Wat heb je gecontroleerd?
+                      <input className="input" name="note" maxLength={300} required />
+                    </label>
+                    <button className="btn btn-secondary" type="submit">Pauze vrijgeven</button>
+                    <output aria-live="polite" />
+                  </form>
                 </details>
-              )}
+              ))}
+
+
+              <SpotifyMutationReview />
             </section>
           </div>
         )}

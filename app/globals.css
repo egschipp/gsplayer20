@@ -5477,7 +5477,7 @@ details[open] > .details-summary::after {
 .rate-limit-help p { margin: 0; }
 .rate-limit-help b { color: #fff; }
 
-.nav-spotify-limits summary {
+.nav-spotify-limits > summary {
   display: grid;
   gap: 2px;
   min-height: 28px;
@@ -5488,11 +5488,11 @@ details[open] > .details-summary::after {
   list-style: none;
 }
 
-.nav-spotify-limits summary::-webkit-details-marker {
+.nav-spotify-limits > summary::-webkit-details-marker {
   display: none;
 }
 
-.nav-spotify-limits summary span:first-child {
+.nav-spotify-limits > summary span:first-child {
   font-weight: 700;
 }
 
@@ -5612,3 +5612,5 @@ details[open] > .details-summary::after {
 @media (max-width: 680px) {
   .settings-overview-grid { grid-template-columns: 1fr; }
 }
+
+.spotify-limit-usage { display: block; }

@@ -36,5 +36,5 @@ export function inferSpotifyRequestPriority(
     return "default";
   }
 
-  return "background";
+  return "default";
 }

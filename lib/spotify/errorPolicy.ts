@@ -36,8 +36,7 @@ export function shouldRetrySpotifyRequest(
   method: string,
   code: string
 ): boolean {
-  if (code === "QUOTA_EXCEEDED") return false;
-  const normalizedMethod = method.toUpperCase();
-  if (!new Set(["GET", "PUT", "DELETE"]).has(normalizedMethod)) return false;
-  return [429, 500, 502, 503, 504].includes(status);
+  if (method.toUpperCase() !== "GET") return false;
+  if (status === 429) return code === "RATE_LIMIT";
+  return [500, 502, 503, 504].includes(status);
 }

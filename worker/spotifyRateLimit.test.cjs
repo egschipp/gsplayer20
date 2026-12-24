@@ -16,10 +16,12 @@ function openBudgets(t) {
   const file = path.join(directory, "test.sqlite");
   const web = new Database(file);
   web.exec(`
+    CREATE TABLE jobs (id TEXT PRIMARY KEY);
     CREATE TABLE spotify_request_events (id INTEGER PRIMARY KEY, requested_at INTEGER NOT NULL, source TEXT NOT NULL);
     CREATE TABLE spotify_rate_state (id INTEGER PRIMARY KEY, blocked_until INTEGER NOT NULL, reason TEXT, updated_at INTEGER NOT NULL);
     CREATE TABLE spotify_dispatch_lease (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL);
   `);
+  web.exec(fs.readFileSync(path.join(__dirname, "../db/migrations/0006_spotify_traffic.sql"), "utf8"));
   const worker = new Database(file);
   t.after(() => {
     worker.close();
@@ -34,14 +36,14 @@ test("keeps a valid long Retry-After and distinguishes Personal quota errors", (
     reason: "QUOTA_EXCEEDED",
     retryAfterMs: 86_400_000,
   });
-  assert.deepEqual(readSpotify429('{"error":{"message":"Too many requests"}}', "2"), {
+  assert.deepEqual(readSpotify429('{"error":{"status":429,"message":"Too many requests"}}', "2"), {
     reason: "RATE_LIMIT",
     retryAfterMs: 2000,
   });
-  assert.equal(readSpotify429("invalid JSON", "invalid header").retryAfterMs, 5000);
+  assert.equal(readSpotify429("invalid JSON", "invalid header").reason, "SPOTIFY_UNKNOWN_429");
   assert.equal(
     readSpotify429('{"error":{"reason":"QUOTA_EXCEEDED"}}', null).retryAfterMs,
-    86_400_000
+    null
   );
   assert.equal(
     parseRetryAfterMs("Wed, 21 Oct 2015 07:28:00 GMT", Date.UTC(2015, 9, 21, 7, 27)),
@@ -109,6 +111,7 @@ test("retains hourly and daily usage across two processes and counts catalog IDs
   );
   reserveAndRelease(web, "foreground", 1000, cost);
   assert.equal(worker.getStatus(1000).windows[0].used, 3);
+  assert.equal(worker.getStatus(1000).windows[0].httpRequests, 1);
   assert.equal(web.reserve("foreground", 2000, 13).reason, "SPOTIFY_REQUEST_TOO_LARGE");
 
   const insert = db.prepare(
@@ -144,4 +147,18 @@ test("keeps four short-window requests available for commands after polling is p
     reserveAndRelease(web, "command", second * 1000);
   }
   assert.equal(web.reserve("command", 13_000).reason, "SPOTIFY_SHARED_BUDGET");
+});
+
+
+test("unknown and headerless quota stops survive restart and require review", (t) => {
+  const [web, worker] = openBudgets(t);
+  web.block({ reason: "SPOTIFY_UNKNOWN_429", retryAfterMs: 2000, now: 1000 });
+  worker.block({ reason: "QUOTA_EXCEEDED", retryAfterMs: null, now: 1500 });
+  assert.equal(web.reserve("command", 20_000).retryAfterMs, null);
+  const review = { reviewer: "admin", note: "Incident checked", reason: "SPOTIFY_UNKNOWN_429" };
+  assert.equal(worker.review({ ...review, now: 2999 }), false);
+  assert.equal(worker.review({ ...review, now: 3000 }), true);
+  assert.equal(web.reserve("command", 20_000).reason, "QUOTA_EXCEEDED");
+  assert.equal(web.review({ ...review, reason: "QUOTA_EXCEEDED", now: 20_000 }), true);
+  reserveAndRelease(worker, "command", 20_000);
 });

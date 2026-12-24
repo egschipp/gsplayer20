@@ -74,6 +74,7 @@ export async function GET(req: Request) {
         url: "https://api.spotify.com/v1/me",
         userLevel: true,
         activity: "user_status_profile",
+        priority: "background",
         cacheTtlMs: 15 * 60_000,
         dedupeWindowMs: 5_000,
         correlationId,

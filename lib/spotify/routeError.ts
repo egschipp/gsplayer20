@@ -10,6 +10,9 @@ export function mapSpotifyRouteError(
   options: SpotifyRouteErrorOptions = {}
 ) {
   if (error instanceof SpotifyFetchError) {
+    if (error.code === "SPOTIFY_MUTATION_UNCONFIRMED" || error.code === "SPOTIFY_MUTATION_ALREADY_RECORDED") {
+      return { code: error.code, status: 409 };
+    }
     if (error.status === 401) return { code: "UNAUTHENTICATED", status: 401 };
     if (error.status === 403) {
       return { code: options.forbiddenCode ?? "FORBIDDEN", status: 403 };
@@ -28,12 +31,13 @@ export function mapSpotifyRouteError(
 
 export function spotifyLimitResponse(error: SpotifyFetchError, rateCode = "RATE_LIMIT") {
   const quotaExceeded = error.code === "QUOTA_EXCEEDED";
+  const needsReview = error.code === "SPOTIFY_UNKNOWN_429";
   const retryAfter = error.retryAfterMs
     ? Math.max(1, Math.ceil(error.retryAfterMs / 1000))
     : undefined;
   const headers = new Headers({ "Cache-Control": "no-store" });
   if (retryAfter !== undefined) headers.set("Retry-After", String(retryAfter));
-  if (quotaExceeded) headers.set("X-Spotify-Error", "QUOTA_EXCEEDED");
+  if (quotaExceeded || needsReview) headers.set("X-Spotify-Error", error.code);
   if (error.code.startsWith("SPOTIFY_") || error.code === "LOCAL_RATE_LIMIT") {
     headers.set("X-GSPlayer-Limit", error.code);
   }
@@ -45,8 +49,9 @@ export function spotifyLimitResponse(error: SpotifyFetchError, rateCode = "RATE_
           message:
             "This Spotify feature is temporarily unavailable because the Personal quota is exhausted.",
           retryAfter,
+          retryAutomatically: false,
         }
-      : { error: rateCode, retryAfter },
+      : { error: needsReview ? error.code : rateCode, retryAfter, retryAutomatically: false },
     { status: 429, headers }
   );
 }

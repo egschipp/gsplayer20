@@ -35,6 +35,7 @@ test("shows local Spotify usage and the upstream quota pause in the app header",
   expect(status!.y + status!.height).toBeLessThanOrEqual(badge!.y + badge!.height);
   await summary.click();
   await expect(page.getByText("Gepauzeerd tot").first()).toBeVisible();
+  await page.getByText("Lokaal gebruik per periode").click();
   await expect(page.getByText("200/1200 totaal · 25/80 achtergrond")).toBeVisible();
 });
 

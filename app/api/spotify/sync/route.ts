@@ -86,8 +86,9 @@ export async function POST(req: Request) {
 
   const ip = getRequestIp(req);
   const body = await req.json().catch(() => ({}));
+  const libraryUpdate = body?.type === "library";
   const type = jobMap[body?.type] ?? null;
-  const rlKey = type ? `sync:${type}:${ip}` : `sync:${ip}`;
+  const rlKey = libraryUpdate ? `sync:library:${ip}` : type ? `sync:${type}:${ip}` : `sync:${ip}`;
   const rl = await rateLimitResponse({
     key: rlKey,
     limit: 30,
@@ -98,6 +99,38 @@ export async function POST(req: Request) {
 
   const { session, response } = await requireAppUser();
   if (response) return response;
+
+  if (libraryUpdate) {
+    const db = getSqlite();
+    const userId = session.appUserId as string;
+    const steps = [
+      ["SYNC_TRACKS_INITIAL", "tracks", { offset: 0, limit: 50, maxPagesPerRun: 50 }],
+      ["SYNC_PLAYLISTS", "playlists", {}],
+      ["SYNC_ARTISTS", "artists", {}],
+      ["SYNC_TRACK_METADATA", "track_metadata", {}],
+      ["SYNC_COVERS", "covers", {}],
+    ] as const;
+    const operationId = cryptoRandomId();
+    const now = Date.now();
+    const jobIds = db.transaction(() => steps.map(([jobType, resource, payload]) => {
+      const existing = db.prepare(`
+        SELECT id FROM jobs WHERE user_id = ? AND sync_key = ? AND status IN ('queued', 'running')
+      `).get(userId, jobType) as { id: string } | undefined;
+      if (existing) return existing.id;
+      const jobId = cryptoRandomId();
+      db.prepare(`
+        INSERT INTO jobs (id, user_id, type, sync_key, payload, run_after, status, created_at, updated_at, operation_id)
+        VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+      `).run(jobId, userId, jobType, jobType, JSON.stringify(payload), now, now, now, operationId);
+      db.prepare(`
+        INSERT INTO sync_state (user_id, resource, status, updated_at) VALUES (?, ?, 'queued', ?)
+        ON CONFLICT(user_id, resource) DO UPDATE SET
+          status='queued', updated_at=excluded.updated_at, retry_after_at=NULL, last_error_code=NULL
+      `).run(userId, resource, now);
+      return jobId;
+    })).immediate();
+    return NextResponse.json({ operationId, jobIds, status: "queued" });
+  }
 
   if (!type) {
     return NextResponse.json({ error: "INVALID_TYPE" }, { status: 400 });

@@ -15,6 +15,7 @@ const {
 const { createTokenCrypto } = require("./worker/tokenCrypto.cjs");
 const {
   createSpotifyRequestBudget,
+  getSpotifyCatalogItems,
   getSpotifyRequestCost,
   parseRetryAfterMs,
   readSpotify429,
@@ -140,11 +141,12 @@ async function refreshAccessToken(refreshToken) {
   return res.json();
 }
 
-async function spotifyGet(accessToken, url) {
+async function spotifyGet(accessToken, url, attempt) {
   const res = await withLimiter(async () => {
     const slot = await spotifyBudget.waitForSlot(
       "background",
-      getSpotifyRequestCost(url)
+      getSpotifyRequestCost(url),
+      getSpotifyCatalogItems(url)
     );
     if (!slot.allowed) throw spotifyLimitError(slot.reason, slot.retryAfterMs, true);
 
@@ -156,11 +158,11 @@ async function spotifyGet(accessToken, url) {
       });
       if (response.status === 429) {
         const body = await response.text().catch(() => "");
-        const limit = readSpotify429(body, response.headers.get("retry-after"));
-        spotifyBudget.block(limit);
+        const limit = readSpotify429(body, response.headers.get("retry-after"), attempt);
+        spotifyBudget.block({ ...limit, retryAfterMs: limit.retryAfterMs === null ? null : limit.retryAfterMs + 50 + Math.floor(Math.random() * 251) });
         throw spotifyLimitError(limit.reason, limit.retryAfterMs);
       }
-      return response;
+      return { status: response.status, ok: response.ok, body: await response.text() };
     } finally {
       slot.release();
     }
@@ -172,7 +174,7 @@ async function spotifyGet(accessToken, url) {
     throw err;
   }
 
-  return res.json();
+  return JSON.parse(res.body);
 }
 
 let appTokenCache = null;
@@ -297,6 +299,11 @@ const statements = {
          lease_expires_at=NULL
      WHERE id=?`
   ),
+  stopRelatedJobs: db.prepare(`
+    UPDATE jobs SET status='error', updated_at=?, lease_owner=NULL, lease_expires_at=NULL
+    WHERE operation_id=? AND user_id=? AND id<>? AND status='queued'
+    RETURNING *
+  `),
   deferJob: db.prepare(
     `UPDATE jobs SET status='queued', run_after=?, updated_at=?,
        attempts=max(0, attempts-1), lease_owner=NULL, lease_expires_at=NULL
@@ -791,7 +798,7 @@ async function syncTracksInitial(job) {
   let pages = 0;
   while (pages < maxPagesPerRun) {
     const url = `https://api.spotify.com/v1/me/tracks?limit=${limit}&offset=${currentOffset}`;
-    const data = await spotifyGet(accessToken, url);
+    const data = await spotifyGet(accessToken, url, job.attempts);
     const items = data.items || [];
 
     if (items.length === 0) {
@@ -860,7 +867,7 @@ async function syncTracksIncremental(job) {
 
   while (pages < maxPagesPerRun) {
     const url = `https://api.spotify.com/v1/me/tracks?limit=${limit}&offset=${offset}`;
-    const data = await spotifyGet(accessToken, url);
+    const data = await spotifyGet(accessToken, url, job.attempts);
     const items = data.items || [];
 
     if (items.length === 0) {
@@ -950,7 +957,7 @@ async function syncPlaylists(job) {
 
   while (pages < maxPagesPerRun) {
     const url = `https://api.spotify.com/v1/me/playlists?limit=${limit}&offset=${offset}`;
-    const data = await spotifyGet(accessToken, url);
+    const data = await spotifyGet(accessToken, url, job.attempts);
     const items = data.items || [];
 
     if (items.length === 0) {
@@ -1026,7 +1033,7 @@ async function syncPlaylistItems(job) {
 
   while (pages < maxPagesPerRun) {
     const url = `https://api.spotify.com/v1/playlists/${playlistId}/items?limit=${limit}&offset=${offset}`;
-    const data = await spotifyGet(accessToken, url);
+    const data = await spotifyGet(accessToken, url, job.attempts);
     const items = (data.items || []).map((entry) => ({
       ...entry,
       track: entry?.item ?? entry?.track ?? null,
@@ -1112,7 +1119,8 @@ async function syncTrackMetadata(job) {
     for (const row of rows) {
       const track = await spotifyGet(
         accessToken,
-        `https://api.spotify.com/v1/tracks/${encodeURIComponent(row.track_id)}`
+        `https://api.spotify.com/v1/tracks/${encodeURIComponent(row.track_id)}`,
+        job.attempts
       );
       lastId = row.track_id;
       const now = Date.now();
@@ -1193,7 +1201,8 @@ async function syncArtistMetadata(job) {
     for (const row of rows) {
       const artist = await spotifyGet(
         accessToken,
-        `https://api.spotify.com/v1/artists/${encodeURIComponent(row.artist_id)}`
+        `https://api.spotify.com/v1/artists/${encodeURIComponent(row.artist_id)}`,
+        job.attempts
       );
       lastId = row.artist_id;
       const now = Date.now();
@@ -1385,7 +1394,7 @@ async function runLoop() {
     runMaintenance(now);
     const block = spotifyBudget.getNextBackgroundSlot(now);
     if (block) {
-      await sleep(Math.min(block.retryAfterMs, 30_000));
+      await sleep(Math.min(block.retryAfterMs ?? 30_000, 30_000));
       continue;
     }
     const leaseExpiresAt = now + JOB_LEASE_MS;
@@ -1462,10 +1471,26 @@ async function runLoop() {
         }
         continue;
       }
+      if (!error?.deferred && ["QUOTA_EXCEEDED", "SPOTIFY_UNKNOWN_429"].includes(error?.code)) {
+        const failedAt = Date.now();
+        db.transaction(() => {
+          statements.markJobError.run(failedAt, JSON.stringify({ error: error.code }), job.id);
+          const related = job.operation_id
+            ? statements.stopRelatedJobs.all(failedAt, job.operation_id, job.user_id, job.id)
+            : [];
+          for (const stopped of [job, ...related]) {
+            const stoppedResource = getResourceForJob(stopped);
+            if (stoppedResource !== "unknown") {
+              statements.setSyncError.run(error.code, failedAt, stopped.user_id, stoppedResource);
+            }
+          }
+        }).immediate();
+        continue;
+      }
       if (
         error?.retryAfterMs &&
         (error.deferred ||
-          (error.code !== "QUOTA_EXCEEDED" && job.attempts < MAX_RATE_LIMIT_ATTEMPTS))
+          (error.code === "RATE_LIMIT" && job.attempts < MAX_RATE_LIMIT_ATTEMPTS))
       ) {
         const jitter = Math.floor(Math.random() * 2000);
         const retryAt = Date.now() + error.retryAfterMs + jitter;
@@ -1483,7 +1508,7 @@ async function runLoop() {
             resource
           );
         }
-      } else if (error && error.retryable) {
+      } else if (error?.retryable && job.attempts < MAX_RATE_LIMIT_ATTEMPTS) {
         const attempt = Math.max(1, Number(job.attempts || 1));
         const backoff = Math.min(
           MAX_RETRY_DELAY_MS,
@@ -1502,7 +1527,7 @@ async function runLoop() {
           );
         }
       } else {
-        const message = error?.retryAfterMs ? error.code : sanitizeErrorMessage(error);
+        const message = error?.code || sanitizeErrorMessage(error);
         statements.markJobError.run(
           Date.now(),
           JSON.stringify({ error: message }),

@@ -47,7 +47,7 @@ export class SpotifyRateLimitError extends Error {
 const config: Config = {
   globalConcurrency: Number(process.env.SPOTIFY_GLOBAL_CONCURRENCY || "8"),
   perUserConcurrency: Number(process.env.SPOTIFY_PER_USER_CONCURRENCY || "3"),
-  maxQueueSize: Number(process.env.SPOTIFY_QUEUE_MAX_SIZE || "500"),
+  maxQueueSize: Math.min(32, Number(process.env.SPOTIFY_QUEUE_MAX_SIZE || "32") || 32),
   perUserBurst: Number(process.env.SPOTIFY_PER_USER_BURST || "12"),
   perUserRefillPerSec: Number(process.env.SPOTIFY_PER_USER_REFILL_PER_SEC || "4"),
   queueTimeoutMs: Number(process.env.SPOTIFY_QUEUE_TIMEOUT_MS || "12000"),
@@ -281,7 +281,10 @@ export async function scheduleSpotifyRequest<T>(args: {
 }): Promise<T> {
   await checkCircuit(args.userKey);
 
-  if (totalQueueDepth() >= config.maxQueueSize) {
+  const userQueued = Object.values(queueByPriority).reduce(
+    (count, queue) => count + queue.filter((task) => task.userKey === args.userKey).length, 0
+  );
+  if (totalQueueDepth() >= config.maxQueueSize || userQueued >= 8) {
     incCounter("spotify_queue_rejected_total", {
       reason: "queue_full",
       priority: args.priority,
